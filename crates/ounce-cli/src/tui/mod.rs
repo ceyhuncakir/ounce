@@ -14,9 +14,6 @@ use crate::Ctx;
 use crate::cli::UiArgs;
 use app::App;
 
-/// The run list is re-read less often than the data of the runs on screen.
-const RUN_LIST_INTERVAL: Duration = Duration::from_secs(2);
-
 pub fn run(ctx: &mut Ctx<'_>, args: &UiArgs) -> Result<()> {
     if !io::stdout().is_terminal() {
         bail!(
@@ -37,6 +34,8 @@ pub fn run(ctx: &mut Ctx<'_>, args: &UiArgs) -> Result<()> {
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, interval: Duration) -> Result<()> {
     let mut last_data = Instant::now();
     let mut last_runs = Instant::now();
+    // How long the last re-read of the run list took.
+    let mut runs_cost = Duration::ZERO;
     let mut redraw = true;
     loop {
         if redraw {
@@ -59,8 +58,13 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, interval: Duration)
             }
         }
         if last_data.elapsed() >= interval {
-            if last_runs.elapsed() >= RUN_LIST_INTERVAL.max(interval) {
+            // Listing costs two small files per run: nothing for a few
+            // dozen runs, noticeable for thousands. Keep it under about 5%
+            // of the time by spacing the re-reads out as they get slower.
+            if last_runs.elapsed() >= runs_cost * 20 {
+                let started = Instant::now();
                 app.refresh_runs()?;
+                runs_cost = started.elapsed();
                 last_runs = Instant::now();
             }
             app.refresh_data();

@@ -53,7 +53,9 @@ pub fn compact(v: f64) -> String {
     }
     let a = v.abs();
     for (limit, suffix) in [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")] {
-        if a >= limit {
+        // A value that would round up to 1000 of a unit belongs to the next
+        // one: 999,999 is "1M", not "1000k".
+        if a >= limit * 0.9995 {
             let scaled = v / limit;
             let decimals = if scaled.abs() >= 100.0 {
                 0
@@ -259,6 +261,11 @@ mod tests {
         assert_eq!(compact(12_340.0), "12.3k");
         assert_eq!(compact(123_400.0), "123k");
         assert_eq!(compact(2_500_000.0), "2.5M");
+        assert_eq!(compact(999_499.0), "999k");
+        assert_eq!(compact(999_999.0), "1M");
+        assert_eq!(compact(999.4), "999.4");
+        assert_eq!(compact(999.6), "1k");
+        assert_eq!(compact(999_999_999.0), "1B");
         assert_eq!(compact(-3e9), "-3B");
         assert_eq!(compact(0.25), "0.25");
     }

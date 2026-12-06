@@ -113,7 +113,11 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
         Span::styled(format!(" {}", app.store().root().display()), DIM),
     ]);
     buf.set_line(area.x, area.y, &left, area.width);
-    let mut right = vec![Span::styled(format!("{} runs", app.total_runs()), DIM)];
+    let total = app.total_runs();
+    let mut right = vec![Span::styled(
+        format!("{total} run{}", if total == 1 { "" } else { "s" }),
+        DIM,
+    )];
     if running > 0 {
         right.push(Span::styled(" · ", DIM));
         right.push(Span::styled(

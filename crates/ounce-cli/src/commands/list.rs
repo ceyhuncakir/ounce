@@ -29,6 +29,56 @@ fn config_value(run: &RunInfo, key: &str) -> Option<Value> {
         .map(|(_, v)| v)
 }
 
+/// How much a metric deserves one of the few columns in a listing, lowest
+/// first: losses, then scores, then anything else, then bookkeeping such as
+/// the learning rate or the epoch counter.
+fn interest(name: &str) -> u8 {
+    let name = name.to_lowercase();
+    let last = name.rsplit(['/', '.']).next().unwrap_or(&name);
+    const BOOKKEEPING: [&str; 9] = [
+        "lr",
+        "learning_rate",
+        "epoch",
+        "step",
+        "global_step",
+        "time",
+        "eta",
+        "grad_norm",
+        "throughput",
+    ];
+    const SCORES: [&str; 20] = [
+        "acc",
+        "f1",
+        "auc",
+        "score",
+        "reward",
+        "return",
+        "error",
+        "perplexity",
+        "ppl",
+        "bleu",
+        "rouge",
+        "iou",
+        "map",
+        "psnr",
+        "mse",
+        "mae",
+        "rmse",
+        "precision",
+        "recall",
+        "wer",
+    ];
+    if BOOKKEEPING.contains(&last) || last.starts_with("lr_") {
+        3
+    } else if name.contains("loss") {
+        0
+    } else if SCORES.iter().any(|word| last.contains(word)) {
+        1
+    } else {
+        2
+    }
+}
+
 fn metric_value(run: &RunInfo, name: &str, agg: Agg) -> Option<f64> {
     run.summary
         .metrics
@@ -239,22 +289,24 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         }
         chosen
     } else {
-        let mut by_spread: Vec<(&str, usize)> = names
+        let mut ranked: Vec<(u8, usize, &str)> = names
             .iter()
             .map(|name| {
-                (
-                    *name,
-                    runs.iter()
-                        .filter(|r| r.summary.metrics.contains_key(*name))
-                        .count(),
-                )
+                let spread = runs
+                    .iter()
+                    .filter(|r| r.summary.metrics.contains_key(*name))
+                    .count();
+                (interest(name), spread, *name)
             })
             .collect();
-        by_spread.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        by_spread.into_iter().map(|(name, _)| name).collect()
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
+        ranked.into_iter().map(|(_, _, name)| name).collect()
     };
     let mut used: usize = columns.iter().map(|c| c.width() + 2).sum();
     let mut hidden = 0;
+    // Once a column does not fit, the less interesting ones after it are
+    // left out too, rather than letting a narrow one jump the queue.
+    let mut full = false;
     for name in chosen {
         let column = Column::new(
             name,
@@ -266,10 +318,11 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
             }),
         );
         let needed = column.width() + 2;
-        if explicit || used + needed <= ctx.width + 2 {
+        if explicit || (!full && used + needed <= ctx.width + 2) {
             used += needed;
             columns.push(column);
         } else {
+            full = true;
             hidden += 1;
         }
     }
@@ -489,4 +542,56 @@ pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listings_put_losses_and_scores_before_bookkeeping() {
+        let mut names = vec![
+            "epoch",
+            "grad_norm",
+            "lr",
+            "train/acc",
+            "train/loss",
+            "val/acc",
+            "val/loss",
+            "tokens",
+            "lr_head",
+            "eval/f1",
+            "Loss",
+        ];
+        names.sort_by_key(|name| (interest(name), *name));
+        assert_eq!(
+            names,
+            [
+                "Loss",
+                "train/loss",
+                "val/loss",
+                "eval/f1",
+                "train/acc",
+                "val/acc",
+                "tokens",
+                "epoch",
+                "grad_norm",
+                "lr",
+                "lr_head"
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_values_sort_last_in_both_directions() {
+        let cmp = |a: Option<f64>, b: Option<f64>, reverse| {
+            compare_present(a, b, reverse, |x, y| x.total_cmp(y))
+        };
+        assert_eq!(cmp(Some(1.0), Some(2.0), false), Ordering::Less);
+        assert_eq!(cmp(Some(1.0), Some(2.0), true), Ordering::Greater);
+        assert_eq!(cmp(Some(1.0), None, false), Ordering::Less);
+        assert_eq!(cmp(Some(1.0), None, true), Ordering::Less);
+        assert_eq!(cmp(None, Some(1.0), true), Ordering::Greater);
+        assert_eq!(cmp(None, None, false), Ordering::Equal);
+    }
 }
