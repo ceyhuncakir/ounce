@@ -1,0 +1,28 @@
+[package]
+name = "ounce-cli"
+description = "Terminal dashboard and command line for ounce experiment tracking."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "ounce_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ounce"
+path = "src/main.rs"
+
+[dependencies]
+ounce.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+clap_complete = "4.6"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+unicode-width = "0.2"

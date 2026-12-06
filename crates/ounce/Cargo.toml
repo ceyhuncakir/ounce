@@ -1,0 +1,23 @@
+[package]
+name = "ounce"
+description = "Lightweight local experiment tracking for machine learning: metrics, events, weights and artifacts in plain files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["system"]
+# Sample CPU, memory and GPU usage in the background while a run is active.
+system = ["dep:sysinfo"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+sysinfo = { version = "0.40", optional = true, default-features = false, features = ["system"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

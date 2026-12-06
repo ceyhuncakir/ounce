@@ -1,0 +1,15 @@
+# Rust
+/target/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/dist/
+# the compiled extension that `maturin develop` drops next to the Python sources
+/python/ounce/_ounce*.so
+/python/ounce/_ounce*.pyd
+
+# runs recorded while developing
+.ounce/

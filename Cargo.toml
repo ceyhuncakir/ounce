@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/ounce", "crates/ounce-cli", "crates/ounce-py"]
+# `cargo build` / `cargo test` at the root leave the Python extension alone;
+# it is built by maturin (see pyproject.toml).
+default-members = ["crates/ounce", "crates/ounce-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+readme = "README.md"
+keywords = ["machine-learning", "experiment-tracking", "mlops", "cli", "tui"]
+categories = ["command-line-utilities", "science"]
+
+[workspace.dependencies]
+ounce = { path = "crates/ounce", version = "0.1.0" }
+ounce-cli = { path = "crates/ounce-cli", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: values must read back bit-for-bit as they were logged.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
