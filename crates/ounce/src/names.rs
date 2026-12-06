@@ -16,10 +16,10 @@ const NOUNS: &[&str] = &[
     "badger", "beacon", "birch", "breeze", "brook", "canyon", "cedar", "cloud", "comet", "coral",
     "crane", "creek", "dune", "ember", "falcon", "fern", "finch", "fjord", "forest", "fox",
     "glacier", "grove", "harbor", "hawk", "heron", "hill", "island", "jungle", "lake", "lark",
-    "lynx", "maple", "meadow", "mesa", "moon", "moss", "otter", "owl", "panda", "peak",
-    "pine", "pond", "prairie", "quartz", "raven", "reef", "ridge", "river", "robin", "sage",
-    "sparrow", "spruce", "star", "stone", "summit", "thunder", "tiger", "tundra", "valley", "wave",
-    "willow", "wolf", "wren", "yak",
+    "lynx", "maple", "meadow", "mesa", "moon", "moss", "otter", "owl", "panda", "peak", "pine",
+    "pond", "prairie", "quartz", "raven", "reef", "ridge", "river", "robin", "sage", "sparrow",
+    "spruce", "star", "stone", "summit", "thunder", "tiger", "tundra", "valley", "wave", "willow",
+    "wolf", "wren", "yak",
 ];
 
 /// A random two-word name followed by a running number.

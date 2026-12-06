@@ -212,7 +212,10 @@ mod tests {
             assert_eq!(s.as_str().parse::<Status>().unwrap(), s);
         }
         assert!("paused".parse::<Status>().is_err());
-        assert_eq!(serde_json::to_string(&Status::Failed).unwrap(), "\"failed\"");
+        assert_eq!(
+            serde_json::to_string(&Status::Failed).unwrap(),
+            "\"failed\""
+        );
     }
 
     #[test]

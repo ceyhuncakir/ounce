@@ -91,7 +91,10 @@ impl Store {
         // store out of `git status` unless the user decides otherwise.
         let ignore = store.root.join(".gitignore");
         if !ignore.exists() {
-            let _ = fs::write(&ignore, "# created by ounce; delete to track runs in git\n*\n");
+            let _ = fs::write(
+                &ignore,
+                "# created by ounce; delete to track runs in git\n*\n",
+            );
         }
         Ok(store)
     }
@@ -266,10 +269,16 @@ pub fn pick(runs: &[RunInfo], reference: &str) -> Result<usize> {
 
     let nth = match reference {
         "latest" | "@" => Some(0),
-        _ => reference.strip_prefix('@').and_then(|n| n.parse::<usize>().ok()),
+        _ => reference
+            .strip_prefix('@')
+            .and_then(|n| n.parse::<usize>().ok()),
     };
     if let Some(n) = nth {
-        return if n < runs.len() { Ok(n) } else { Err(not_found()) };
+        return if n < runs.len() {
+            Ok(n)
+        } else {
+            Err(not_found())
+        };
     }
     if reference.is_empty() {
         return Err(not_found());

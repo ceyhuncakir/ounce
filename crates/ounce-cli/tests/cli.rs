@@ -1,0 +1,1177 @@
+//! The `ounce` binary, run for real against stores on disk.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use ounce::{ArtifactOptions, Level, Run, Status, Store, TensorStats};
+use serde_json::{Value, json};
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+struct Output {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+impl Output {
+    fn ok(self) -> String {
+        assert_eq!(
+            self.code, 0,
+            "stdout:\n{}\nstderr:\n{}",
+            self.stdout, self.stderr
+        );
+        self.stdout
+    }
+
+    fn fails_with(self, needle: &str) {
+        assert_ne!(self.code, 0, "expected a failure, got:\n{}", self.stdout);
+        assert!(
+            self.stderr.contains(needle),
+            "stderr lacks {needle:?}:\n{}",
+            self.stderr
+        );
+    }
+}
+
+impl Fixture {
+    fn new(name: &str) -> Fixture {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("cli-{name}-{}-{nanos:x}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Fixture { dir }
+    }
+
+    fn store_dir(&self) -> PathBuf {
+        self.dir.join(".ounce")
+    }
+
+    fn store(&self) -> Store {
+        Store::at(self.store_dir())
+    }
+
+    fn start(&self, project: &str, name: &str, config: Value) -> Run {
+        ounce::init(project)
+            .store(self.store_dir())
+            .name(name)
+            .config(config)
+            .capture_git(false)
+            .system_interval(None)
+            .flush_interval(Duration::from_millis(5))
+            .start()
+            .unwrap()
+    }
+
+    /// alpha and beta (project vision, finished), gamma (project text, failed).
+    fn populate(&self) {
+        let alpha = self.start(
+            "vision",
+            "alpha",
+            json!({"lr": 0.001, "batch_size": 64, "optimizer": "adam"}),
+        );
+        for step in 0..50u64 {
+            let x = step as f64;
+            alpha.log([("train/loss", 1.0 / (x + 1.0)), ("train/acc", x / 50.0)]);
+            if step % 10 == 9 {
+                alpha.log_at(step, [("val/loss", 1.5 / (x + 1.0))]);
+            }
+        }
+        alpha.event(Level::Info, "warmup done");
+        alpha.event_with(Level::Warn, "lr reduced", json!({"lr": 0.0001}));
+        alpha.event(Level::Error, "one bad batch skipped");
+        for (step, scale) in [(0u64, 1.0f32), (49, 2.0)] {
+            let weights: Vec<f32> = (0..200)
+                .map(|i| (i as f32 - 100.0) * 0.01 * scale)
+                .collect();
+            alpha.log_tensor_stats(
+                "fc.weight",
+                "weight",
+                vec![10, 20],
+                TensorStats::from_f32(&weights, 32),
+                Some(step),
+            );
+            alpha.log_tensor_stats(
+                "fc.weight",
+                "grad",
+                vec![10, 20],
+                TensorStats::from_f32(&[0.0; 200], 32),
+                Some(step),
+            );
+        }
+        let checkpoint = self.dir.join("model.bin");
+        fs::write(&checkpoint, vec![1u8; 4096]).unwrap();
+        alpha
+            .log_artifact(&checkpoint, ArtifactOptions::named("model").kind("model"))
+            .unwrap();
+        fs::write(&checkpoint, vec![2u8; 8192]).unwrap();
+        alpha
+            .log_artifact(
+                &checkpoint,
+                ArtifactOptions::named("model").kind("model").alias("best"),
+            )
+            .unwrap();
+        fs::create_dir_all(self.dir.join("export/sub")).unwrap();
+        fs::write(self.dir.join("export/a.txt"), b"a").unwrap();
+        fs::write(self.dir.join("export/sub/b.txt"), b"bb").unwrap();
+        alpha
+            .log_artifact(self.dir.join("export"), ArtifactOptions::named("export"))
+            .unwrap();
+        alpha.set_tags(vec!["baseline".into()]);
+        alpha.update_summary(json!({"best_acc": 0.98}).as_object().unwrap().clone());
+        alpha.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+
+        let beta = self.start(
+            "vision",
+            "beta",
+            json!({"lr": 0.01, "batch_size": 64, "optimizer": "adam"}),
+        );
+        for step in 0..30u64 {
+            beta.log([("train/loss", 2.0 / (step as f64 + 1.0))]);
+        }
+        beta.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+
+        let gamma = self.start("text", "gamma", json!({"lr": 1.0}));
+        gamma.log([("train/loss", 5.0)]);
+        gamma.log([("train/loss", f64::NAN)]);
+        gamma.fail("loss diverged").unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ounce"));
+        command
+            .arg("--dir")
+            .arg(self.store_dir())
+            .args(args)
+            .env_remove("OUNCE_DIR")
+            .env_remove("NO_COLOR")
+            .env("COLUMNS", "120")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        finish(self.command(args))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn finish(mut command: Command) -> Output {
+    let output = command.output().expect("the ounce binary runs");
+    Output {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: output.status.code().unwrap_or(-1),
+    }
+}
+
+fn has_braille(text: &str) -> bool {
+    text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+}
+
+/// One column of the run rows of `ounce ls`: the lines that start with a
+/// run id, which leaves out the header and any footnote.
+fn first_columns(table: &str, column: usize) -> Vec<String> {
+    let is_run_id = |token: &str| {
+        token.len() == 8
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| line.split_whitespace().next().is_some_and(is_run_id))
+        .filter_map(|line| line.split_whitespace().nth(column).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn ls_lists_runs_newest_first() {
+    let fixture = Fixture::new("ls");
+    fixture.populate();
+    let out = fixture.run(&["ls"]).ok();
+    let header = out.lines().next().unwrap();
+    for column in [
+        "ID",
+        "NAME",
+        "PROJECT",
+        "STATE",
+        "STARTED",
+        "RUNTIME",
+        "STEP",
+        "train/loss",
+        "TAGS",
+    ] {
+        assert!(header.contains(column), "header lacks {column}: {header}");
+    }
+    assert_eq!(first_columns(&out, 1), ["gamma", "beta", "alpha"]);
+    let gamma = out.lines().nth(1).unwrap();
+    assert!(
+        gamma.contains("failed") && gamma.contains("text") && gamma.contains("nan"),
+        "{gamma}"
+    );
+    let alpha = out.lines().nth(3).unwrap();
+    assert!(
+        alpha.contains("finished") && alpha.contains("vision") && alpha.contains("baseline"),
+        "{alpha}"
+    );
+    assert!(alpha.contains("0.02"), "last train/loss of alpha: {alpha}");
+    assert!(!out.contains('\x1b'), "no colour when piped");
+    assert!(out.lines().all(|l| !l.ends_with(' ')), "no trailing blanks");
+}
+
+#[test]
+fn ls_filters_sorts_limits_and_selects_columns() {
+    let fixture = Fixture::new("lsopts");
+    fixture.populate();
+    let names = |args: &[&str]| first_columns(&fixture.run(args).ok(), 1);
+
+    assert_eq!(names(&["ls", "-p", "vision"]), ["beta", "alpha"]);
+    assert_eq!(names(&["ls", "--status", "failed"]), ["gamma"]);
+    assert_eq!(names(&["ls", "--tag", "baseline"]), ["alpha"]);
+    assert_eq!(names(&["ls", "-r"]), ["alpha", "beta", "gamma"]);
+    assert_eq!(names(&["ls", "--sort", "name"]), ["alpha", "beta", "gamma"]);
+    assert_eq!(names(&["ls", "--sort", "step"]), ["gamma", "beta", "alpha"]);
+    // By a metric: smallest first, and the run without a finite value last.
+    assert_eq!(
+        names(&["ls", "--sort", "train/loss", "--agg", "min"]),
+        ["alpha", "beta", "gamma"]
+    );
+    assert_eq!(
+        names(&["ls", "--sort", "train/loss", "--agg", "min", "-r"]),
+        ["gamma", "beta", "alpha"]
+    );
+    // A metric only one run has: the others sort after it either way.
+    assert_eq!(names(&["ls", "--sort", "val/loss"])[0], "alpha");
+    assert_eq!(names(&["ls", "--sort", "val/loss", "-r"])[0], "alpha");
+
+    let limited = fixture.run(&["ls", "-n", "1"]).ok();
+    assert_eq!(first_columns(&limited, 1)[0], "gamma");
+    assert!(limited.contains("1 of 3 runs shown"), "{limited}");
+    assert!(
+        !fixture
+            .run(&["ls", "-n", "1", "-a"])
+            .ok()
+            .contains("runs shown")
+    );
+
+    let columns = fixture
+        .run(&["ls", "-m", "val/loss", "-c", "lr,optimizer", "-p", "vision"])
+        .ok();
+    let header = columns.lines().next().unwrap();
+    assert!(
+        header.contains("lr") && header.contains("optimizer") && header.contains("val/loss"),
+        "{header}"
+    );
+    assert!(
+        !header.contains("train/acc"),
+        "only the metrics asked for: {header}"
+    );
+    assert!(
+        !header.contains("PROJECT"),
+        "one project listed: no column for it"
+    );
+    assert!(columns.contains("0.01") && columns.contains("adam"));
+
+    fixture
+        .run(&["ls", "--status", "sleeping"])
+        .fails_with("unknown status");
+    fixture
+        .run(&["ls", "--sort", "nonsense"])
+        .fails_with("cannot sort by 'nonsense'");
+    fixture
+        .run(&["ls", "--sort", "train"])
+        .fails_with("matches several metrics");
+    fixture
+        .run(&["ls", "-m", "nonsense"])
+        .fails_with("no metric matches");
+    assert!(
+        fixture
+            .run(&["ls", "-p", "nobody"])
+            .ok()
+            .contains("none of the 3 runs match")
+    );
+}
+
+#[test]
+fn ls_and_show_json_are_machine_readable() {
+    let fixture = Fixture::new("json");
+    fixture.populate();
+    let list: Value = serde_json::from_str(&fixture.run(&["ls", "--json"]).ok()).unwrap();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["name"], "gamma");
+    assert_eq!(list[0]["status"], "failed");
+    // NaN cannot be a JSON number; it is spelled out.
+    assert_eq!(list[0]["metrics"]["train/loss"]["last"], "NaN");
+    assert_eq!(list[0]["metrics"]["train/loss"]["min"], 5.0);
+    let alpha = &list[2];
+    assert_eq!(alpha["step"], 49);
+    assert_eq!(alpha["config"]["batch_size"], 64);
+    assert_eq!(alpha["summary"]["best_acc"], 0.98);
+    assert_eq!(alpha["metrics"]["train/loss"]["min"], 0.02);
+    assert_eq!(alpha["metrics"]["train/loss"]["count"], 50);
+    assert_eq!(alpha["tags"], json!(["baseline"]));
+
+    let show: Value =
+        serde_json::from_str(&fixture.run(&["show", "alpha", "--json"]).ok()).unwrap();
+    assert_eq!(show["id"], alpha["id"]);
+    assert_eq!(show["artifacts"].as_array().unwrap().len(), 3);
+    assert_eq!(show["events"], 3);
+    assert_eq!(show["pid"], std::process::id());
+}
+
+#[test]
+fn show_describes_one_run() {
+    let fixture = Fixture::new("show");
+    fixture.populate();
+    let out = fixture.run(&["show", "alpha"]).ok();
+    for needle in [
+        "alpha",
+        "finished",
+        "project  vision",
+        "runtime",
+        "step     49 (55 log calls)",
+        "tags     baseline",
+        "config",
+        "batch_size  64",
+        "optimizer   adam",
+        "summary",
+        "best_acc  0.98",
+        "metrics",
+        "train/loss",
+        "TREND",
+        "weights",
+        "2 tensors tracked over 2 snapshots",
+        "artifacts",
+        "model",
+        "v1",
+        "export",
+        "events",
+        "one bad batch skipped",
+    ] {
+        assert!(out.contains(needle), "show lacks {needle:?}:\n{out}");
+    }
+    // The newest run is the default, and a failure shows its reason.
+    let latest = fixture.run(&["show"]).ok();
+    assert!(latest.starts_with("gamma"), "{latest}");
+    assert!(
+        latest.contains("error    loss diverged") && latest.contains("(1 nan/inf)"),
+        "{latest}"
+    );
+    // References: position, id prefix, name prefix.
+    assert!(fixture.run(&["show", "@2"]).ok().starts_with("alpha"));
+    assert!(fixture.run(&["show", "al"]).ok().starts_with("alpha"));
+    let id = fixture.store().resolve("alpha").unwrap().meta.id;
+    assert!(fixture.run(&["show", &id[..4]]).ok().starts_with("alpha"));
+    fixture
+        .run(&["show", "nobody"])
+        .fails_with("no run matches 'nobody'");
+    fixture
+        .run(&["show", "@9"])
+        .fails_with("no run matches '@9'");
+}
+
+#[test]
+fn plot_draws_charts_in_text() {
+    let fixture = Fixture::new("plot");
+    fixture.populate();
+    let out = fixture
+        .run(&[
+            "plot",
+            "alpha",
+            "-m",
+            "train/loss",
+            "--width",
+            "80",
+            "--height",
+            "12",
+        ])
+        .ok();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "train/loss");
+    assert_eq!(
+        lines.len(),
+        1 + 12 + 1,
+        "title, chart, one legend line:\n{out}"
+    );
+    assert!(has_braille(&out) && out.contains('└') && out.contains('┤'));
+    assert!(
+        lines.iter().all(|l| l.chars().count() <= 80),
+        "fits the width asked for"
+    );
+    assert!(
+        lines[13].contains("alpha")
+            && lines[13].contains("last 0.02")
+            && lines[13].contains("50 points"),
+        "{}",
+        lines[13]
+    );
+
+    // Several runs and several metrics: one chart per metric, one legend line per run.
+    let both = fixture
+        .run(&["plot", "alpha", "beta", "gamma", "-m", "loss"])
+        .ok();
+    assert_eq!(
+        both.lines()
+            .filter(|l| l.starts_with("train/loss") || l.starts_with("val/loss"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        both.matches('●').count(),
+        3 + 1,
+        "train/loss has three runs, val/loss one"
+    );
+    assert!(both.contains("1 nan/inf"), "{both}");
+
+    let options = fixture
+        .run(&[
+            "plot",
+            "alpha",
+            "-m",
+            "train/loss",
+            "--smooth",
+            "0.9",
+            "--log",
+            "-x",
+            "time",
+        ])
+        .ok();
+    assert!(
+        options.contains("smoothed 0.9, log scale, against time"),
+        "{options}"
+    );
+    // The default plots everything the newest run logged.
+    assert!(fixture.run(&["plot"]).ok().starts_with("train/loss"));
+    let capped = fixture.run(&["plot", "alpha", "--max-charts", "1"]).ok();
+    assert!(capped.contains("2 more metrics not drawn"), "{capped}");
+    // Naming the same run twice does not draw it twice.
+    assert_eq!(
+        fixture
+            .run(&["plot", "alpha", "@2", "-m", "val/loss"])
+            .ok()
+            .matches('●')
+            .count(),
+        1
+    );
+
+    fixture
+        .run(&["plot", "-m", "nonsense"])
+        .fails_with("no metric matches");
+    fixture
+        .run(&["plot", "--smooth", "1"])
+        .fails_with("--smooth must be");
+    fixture
+        .run(&["plot", "--system"])
+        .fails_with("no system samples");
+}
+
+#[test]
+fn compare_shows_what_differs() {
+    let fixture = Fixture::new("compare");
+    fixture.populate();
+    let out = fixture.run(&["compare", "alpha", "beta"]).ok();
+    assert!(
+        out.lines().next().unwrap().contains("alpha")
+            && out.lines().next().unwrap().contains("beta")
+    );
+    assert!(out.contains("config (differences)"), "{out}");
+    let lr = out
+        .lines()
+        .find(|l| l.starts_with("lr"))
+        .expect("lr differs");
+    assert!(lr.contains("0.001") && lr.contains("0.01"), "{lr}");
+    assert!(
+        !out.lines().any(|l| l.starts_with("batch_size")),
+        "identical values are left out:\n{out}"
+    );
+    assert!(
+        out.contains("2 config values are the same in every run"),
+        "{out}"
+    );
+    let loss = out.lines().find(|l| l.starts_with("train/loss")).unwrap();
+    assert!(loss.contains("0.02") && loss.contains("0.06667"), "{loss}");
+    assert!(
+        out.lines()
+            .find(|l| l.starts_with("val/loss"))
+            .unwrap()
+            .trim_end()
+            .ends_with('-')
+    );
+    assert!(out.contains("best_acc"));
+
+    let all = fixture
+        .run(&[
+            "compare", "alpha", "beta", "-a", "--agg", "max", "-m", "train/*",
+        ])
+        .ok();
+    assert!(
+        all.lines().any(|l| l.starts_with("batch_size")) && all.contains("metrics (max)"),
+        "{all}"
+    );
+    assert!(!all.contains("val/loss"));
+    // With no arguments: the two newest.
+    let newest = fixture.run(&["compare"]).ok();
+    assert!(
+        newest.lines().next().unwrap().contains("gamma")
+            && newest.lines().next().unwrap().contains("beta")
+    );
+    fixture
+        .run(&["compare", "alpha"])
+        .fails_with("at least two runs");
+}
+
+#[test]
+fn history_prints_exactly_what_was_logged() {
+    let fixture = Fixture::new("history");
+    fixture.populate();
+    let text = fixture.run(&["history", "alpha", "-n", "3"]).ok();
+    assert_eq!(text.lines().count(), 3);
+    assert!(
+        text.lines().last().unwrap().contains("val/loss=0.03"),
+        "{text}"
+    );
+    assert_eq!(
+        fixture
+            .run(&["history", "alpha", "--all"])
+            .ok()
+            .lines()
+            .count(),
+        55
+    );
+
+    // CSV: one row per step, values at full precision.
+    let csv = fixture.run(&["history", "alpha", "--csv"]).ok();
+    let mut rows = csv.lines();
+    assert_eq!(
+        rows.next().unwrap(),
+        "step,time,train/acc,train/loss,val/loss"
+    );
+    let rows: Vec<Vec<&str>> = rows.map(|r| r.split(',').collect()).collect();
+    assert_eq!(
+        rows.len(),
+        50,
+        "the validation log calls merged into their step's row"
+    );
+    for (step, row) in rows.iter().enumerate() {
+        assert_eq!(row[0].parse::<usize>().unwrap(), step);
+        assert_eq!(
+            row[3].parse::<f64>().unwrap(),
+            1.0 / (step as f64 + 1.0),
+            "bit-for-bit"
+        );
+        let expect_val = step % 10 == 9;
+        assert_eq!(!row[4].is_empty(), expect_val, "row {step}: {row:?}");
+        if expect_val {
+            assert_eq!(row[4].parse::<f64>().unwrap(), 1.5 / (step as f64 + 1.0));
+        }
+    }
+    let filtered = fixture
+        .run(&["history", "alpha", "--csv", "-m", "val"])
+        .ok();
+    assert_eq!(filtered.lines().next().unwrap(), "step,time,val/loss");
+    assert_eq!(filtered.lines().count(), 1 + 5);
+
+    // JSON lines, with non-finite values spelled out.
+    let json_lines = fixture.run(&["history", "gamma", "--json"]).ok();
+    let records: Vec<Value> = json_lines
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["metrics"]["train/loss"], 5.0);
+    assert_eq!(records[1]["metrics"]["train/loss"], "NaN");
+    assert_eq!(records[1]["step"], 1);
+
+    fixture
+        .run(&["history", "alpha", "-m", "nonsense"])
+        .fails_with("no metric matches");
+    let empty = fixture.start("vision", "empty", json!({}));
+    empty.finish().unwrap();
+    assert!(
+        fixture
+            .run(&["history", "empty"])
+            .ok()
+            .contains("nothing logged yet")
+    );
+}
+
+#[test]
+fn events_weights_and_artifacts_are_listed() {
+    let fixture = Fixture::new("lists");
+    fixture.populate();
+
+    let events = fixture.run(&["events", "alpha"]).ok();
+    assert_eq!(events.lines().count(), 3);
+    assert!(events.contains("info") && events.contains("warmup done"));
+    assert!(
+        events.contains("lr reduced") && events.contains("lr=0.0001") && events.contains("step=49")
+    );
+    let serious = fixture.run(&["events", "alpha", "--level", "warn"]).ok();
+    assert_eq!(serious.lines().count(), 2);
+    assert_eq!(
+        fixture
+            .run(&["events", "alpha", "-n", "1"])
+            .ok()
+            .lines()
+            .count(),
+        1
+    );
+    let parsed: Vec<Value> = fixture
+        .run(&["events", "alpha", "--json"])
+        .ok()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(parsed[2]["level"], "error");
+    assert!(fixture.run(&["events", "beta"]).ok().contains("no events"));
+    fixture
+        .run(&["events", "alpha", "--level", "loud"])
+        .fails_with("unknown level");
+
+    let weights = fixture.run(&["weights", "alpha"]).ok();
+    assert!(
+        weights.contains("step 49") && weights.contains("200 parameters"),
+        "{weights}"
+    );
+    let row = weights
+        .lines()
+        .find(|l| l.starts_with("fc.weight  weight"))
+        .unwrap();
+    assert!(
+        row.contains("10×20") && row.contains("-2") && row.contains("1.98"),
+        "{row}"
+    );
+    let grad = weights
+        .lines()
+        .find(|l| l.starts_with("fc.weight  grad"))
+        .unwrap();
+    assert!(
+        grad.contains("100%") && grad.contains("all zero") && grad.contains("(single value)"),
+        "{grad}"
+    );
+    assert!(weights.contains("2 snapshots recorded"));
+    let history = fixture
+        .run(&["weights", "alpha", "--history", "--kind", "weight"])
+        .ok();
+    assert_eq!(history.lines().count(), 1 + 2);
+    assert!(history.lines().nth(1).unwrap().contains(" 0 "), "{history}");
+    let at_start = fixture
+        .run(&["weights", "alpha", "--step", "0", "--kind", "weight"])
+        .ok();
+    assert!(
+        at_start.contains("step 0") && at_start.contains("0.99"),
+        "{at_start}"
+    );
+    assert_eq!(
+        fixture
+            .run(&["weights", "alpha", "--json"])
+            .ok()
+            .lines()
+            .count(),
+        2
+    );
+    assert!(
+        fixture
+            .run(&["weights", "beta"])
+            .ok()
+            .contains("no weight statistics")
+    );
+    fixture
+        .run(&["weights", "alpha", "-m", "conv"])
+        .fails_with("no tensor matches");
+
+    let artifacts = fixture.run(&["artifacts", "alpha"]).ok();
+    assert_eq!(artifacts.lines().count(), 1 + 3);
+    let v1 = artifacts.lines().find(|l| l.contains("v1")).unwrap();
+    assert!(
+        v1.starts_with("model") && v1.contains("8.00 KB") && v1.contains("best"),
+        "{v1}"
+    );
+    let sha = ounce::hash_file(&fixture.dir.join("model.bin")).unwrap().0;
+    assert!(
+        v1.contains(&sha[..12]),
+        "the hash shown is what sha256sum prints: {v1}"
+    );
+    assert!(
+        artifacts
+            .lines()
+            .any(|l| l.starts_with("export") && l.contains("3 B"))
+    );
+    assert!(
+        fixture
+            .run(&["artifacts", "beta"])
+            .ok()
+            .contains("no artifacts")
+    );
+}
+
+#[test]
+fn get_restores_the_exact_bytes() {
+    let fixture = Fixture::new("get");
+    fixture.populate();
+    let out_dir = fixture.dir.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out = out_dir.to_str().unwrap();
+
+    let printed = fixture
+        .run(&["get", "model", "-r", "alpha", "-o", out])
+        .ok();
+    assert_eq!(printed.trim(), out_dir.join("model.bin").to_str().unwrap());
+    assert_eq!(
+        fs::read(out_dir.join("model.bin")).unwrap(),
+        vec![2u8; 8192],
+        "the latest version"
+    );
+    // No silent overwrite; older versions by number; explicit file names.
+    fixture
+        .run(&["get", "model:v0", "-r", "alpha", "-o", out])
+        .fails_with("already exists");
+    fixture
+        .run(&["get", "model:v0", "-r", "alpha", "-o", out, "--force"])
+        .ok();
+    assert_eq!(
+        fs::read(out_dir.join("model.bin")).unwrap(),
+        vec![1u8; 4096]
+    );
+    let named = out_dir.join("best.bin");
+    fixture
+        .run(&[
+            "get",
+            "model:best",
+            "-r",
+            "alpha",
+            "-o",
+            named.to_str().unwrap(),
+        ])
+        .ok();
+    assert_eq!(fs::read(&named).unwrap(), vec![2u8; 8192]);
+    // A directory artifact gets its own folder.
+    let listed = fixture
+        .run(&["get", "export", "-r", "alpha", "-o", out])
+        .ok();
+    assert_eq!(listed.lines().count(), 2);
+    assert_eq!(fs::read(out_dir.join("export/sub/b.txt")).unwrap(), b"bb");
+
+    fixture
+        .run(&["get", "nope", "-r", "alpha"])
+        .fails_with("this run has: export, model");
+    fixture
+        .run(&["get", "model:v7", "-r", "alpha"])
+        .fails_with("no version 'v7'");
+    fixture
+        .run(&["get", "model"])
+        .fails_with("this run has no artifacts");
+
+    // Damage in the store is caught instead of handed out.
+    let object = fixture
+        .store()
+        .object_path(&ounce::hash_file(&named).unwrap().0);
+    fs::write(&object, b"corrupted").unwrap();
+    let target = out_dir.join("again.bin");
+    fixture
+        .run(&[
+            "get",
+            "model:best",
+            "-r",
+            "alpha",
+            "-o",
+            target.to_str().unwrap(),
+        ])
+        .fails_with("no longer matches the recorded contents");
+    assert!(!target.exists());
+}
+
+#[test]
+fn tag_note_and_rename_edit_a_run() {
+    let fixture = Fixture::new("edit");
+    fixture.populate();
+    let meta = || fixture.store().resolve("@1").unwrap().meta;
+
+    assert_eq!(
+        fixture.run(&["tag", "beta", "sweep", "keep"]).ok().trim(),
+        "beta: sweep, keep"
+    );
+    fixture.run(&["tag", "beta", "sweep"]).ok();
+    assert_eq!(
+        meta().tags,
+        ["sweep", "keep"],
+        "adding twice changes nothing"
+    );
+    assert_eq!(
+        fixture
+            .run(&["tag", "beta", "sweep", "--remove"])
+            .ok()
+            .trim(),
+        "beta: keep"
+    );
+    fixture
+        .run(&["tag", "beta", "a,b"])
+        .fails_with("cannot be a tag");
+
+    fixture
+        .run(&["note", "beta", "  learning rate was too high  "])
+        .ok();
+    assert_eq!(meta().notes, "learning rate was too high");
+    assert!(
+        fixture
+            .run(&["show", "beta"])
+            .ok()
+            .contains("notes    learning rate was too high")
+    );
+    assert!(
+        fixture
+            .run(&["note", "beta", ""])
+            .ok()
+            .contains("notes cleared")
+    );
+
+    assert_eq!(
+        fixture.run(&["rename", "beta", "beta-lr-0.01"]).ok().trim(),
+        "beta is now beta-lr-0.01"
+    );
+    assert_eq!(meta().name, "beta-lr-0.01");
+    assert!(fixture.run(&["ls"]).ok().contains("beta-lr-0.01"));
+    fixture
+        .run(&["rename", "beta-lr-0.01", "  "])
+        .fails_with("visible text");
+    // The data is untouched by any of it.
+    assert_eq!(
+        fixture
+            .store()
+            .resolve("@1")
+            .unwrap()
+            .scalars()
+            .unwrap()
+            .records,
+        30
+    );
+}
+
+#[test]
+fn rm_asks_first_and_gc_frees_what_is_left() {
+    let fixture = Fixture::new("rm");
+    fixture.populate();
+    let objects = || {
+        fs::read_dir(fixture.store().objects_dir())
+            .unwrap()
+            .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+            .count()
+    };
+    assert_eq!(objects(), 4);
+
+    // Nobody to ask: refuse rather than delete.
+    fixture
+        .run(&["rm", "alpha"])
+        .fails_with("refusing to delete without --yes");
+    assert_eq!(fixture.store().runs().unwrap().len(), 3);
+    fixture
+        .run(&["rm", "nobody", "-y"])
+        .fails_with("no run matches");
+    assert_eq!(
+        fixture.store().runs().unwrap().len(),
+        3,
+        "a bad reference deletes nothing"
+    );
+
+    let live = fixture.start("vision", "live", json!({}));
+    fixture
+        .run(&["rm", "live", "-y"])
+        .fails_with("still running");
+    assert!(
+        fixture
+            .run(&["rm", "live", "-y", "--force"])
+            .ok()
+            .contains("deleted 1 run")
+    );
+    drop(live);
+
+    let out = fixture.run(&["rm", "alpha", "beta", "alpha", "-y"]).ok();
+    assert!(out.contains("deleted 2 runs"), "{out}");
+    let left: Vec<String> = fixture
+        .store()
+        .runs()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.meta.name)
+        .collect();
+    assert_eq!(left, ["gamma"]);
+    // Fresh objects survive the automatic sweep, then go on request.
+    assert_eq!(objects(), 4);
+    assert!(
+        fixture
+            .run(&["gc"])
+            .ok()
+            .contains("removed 0 unreferenced objects")
+    );
+    let swept = fixture.run(&["gc", "--grace", "0"]).ok();
+    assert!(
+        swept.contains("removed 4 unreferenced objects") && swept.contains("12.0 KB"),
+        "{swept}"
+    );
+    assert_eq!(
+        fs::read_dir(fixture.store().objects_dir()).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_run_being_written_shows_as_running_and_follow_keeps_up() {
+    let fixture = Fixture::new("follow");
+    let run = fixture.start("vision", "live", json!({}));
+    for i in 0..3 {
+        run.log([("loss", i as f64)]);
+    }
+    run.event(Level::Info, "first");
+    run.flush().unwrap();
+    assert!(fixture.run(&["ls"]).ok().contains("running"));
+
+    let mut history = fixture
+        .command(&["history", "live", "--follow", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = fixture
+        .command(&["events", "live", "--follow"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut history_out = BufReader::new(history.stdout.take().unwrap());
+    let mut line = String::new();
+    for expected in 0..3 {
+        line.clear();
+        history_out.read_line(&mut line).unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["step"], expected);
+    }
+
+    // Logged after the followers started.
+    for i in 3..8 {
+        run.log([("loss", i as f64)]);
+    }
+    run.event(Level::Warn, "second");
+    run.flush().unwrap();
+    for expected in 3..8 {
+        line.clear();
+        history_out.read_line(&mut line).unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["step"], expected, "followed live");
+    }
+
+    // Both followers stop by themselves once the run ends.
+    run.log([("loss", 8.0)]);
+    run.finish().unwrap();
+    let mut rest = String::new();
+    history_out.read_to_string(&mut rest).unwrap();
+    assert_eq!(
+        rest.lines().count(),
+        1,
+        "the last record still arrives:\n{rest}"
+    );
+    assert!(history.wait().unwrap().success());
+    let mut event_text = String::new();
+    events
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut event_text)
+        .unwrap();
+    assert!(events.wait().unwrap().success());
+    assert!(
+        event_text.contains("first") && event_text.contains("second"),
+        "{event_text}"
+    );
+    assert_eq!(
+        fixture.store().resolve("live").unwrap().status(),
+        Status::Finished
+    );
+}
+
+#[test]
+fn problems_are_reported_plainly() {
+    let fixture = Fixture::new("errors");
+    // No store there at all.
+    fixture.run(&["ls"]).fails_with("is not an ounce store");
+    // A store that exists but is empty is fine.
+    Store::create(fixture.store_dir()).unwrap();
+    assert!(fixture.run(&["ls"]).ok().contains("no runs yet"));
+    fixture.run(&["show"]).fails_with("no runs yet");
+    fixture.run(&["plot"]).fails_with("no runs yet");
+    fixture
+        .run(&["compare"])
+        .fails_with("needs at least two runs");
+
+    fixture.populate();
+    let twin = fixture.start("vision", "alpha", json!({}));
+    twin.finish().unwrap();
+    fixture
+        .run(&["show", "alpha"])
+        .fails_with("'alpha' matches 2 runs");
+
+    // The dashboard needs a terminal and says what to use instead.
+    fixture.run(&["ui"]).fails_with("needs a terminal");
+    // Usage mistakes exit with 2, as command lines conventionally do.
+    let usage = fixture.run(&["ls", "--bogus"]);
+    assert_eq!(usage.code, 2);
+    assert!(usage.stderr.contains("--bogus"));
+    let help = fixture.run(&["--help"]).ok();
+    assert!(
+        help.contains("Usage: ounce") && help.contains("compare") && help.contains("A RUN can be")
+    );
+    assert!(fixture.run(&["--version"]).ok().starts_with("ounce "));
+
+    // A damaged run does not take the listing down with it.
+    let victim = fixture.store().resolve("beta").unwrap().dir;
+    fs::write(victim.join("meta.json"), b"{ not json").unwrap();
+    let names = first_columns(&fixture.run(&["ls"]).ok(), 1);
+    assert_eq!(names.len(), 3);
+    assert!(!names.contains(&"beta".to_owned()));
+    // Garbage inside a data file costs only the garbage.
+    let alpha = fixture.store().resolve("@2").unwrap();
+    let mut bytes = fs::read(alpha.metrics_path()).unwrap();
+    bytes.extend_from_slice(b"\x00\xff garbage \n{\"s\":50,\"t\":1,\"m\":{\"train/loss\":0.5}}\n");
+    fs::write(alpha.metrics_path(), bytes).unwrap();
+    let csv = fixture.run(&["history", &alpha.meta.id, "--csv"]).ok();
+    assert_eq!(csv.lines().count(), 1 + 51);
+}
+
+#[test]
+fn colour_is_used_only_when_wanted() {
+    let fixture = Fixture::new("colour");
+    fixture.populate();
+    assert!(!fixture.run(&["ls"]).ok().contains('\x1b'));
+    let forced = fixture.run(&["--color", "always", "ls"]).ok();
+    assert!(forced.contains("\x1b[31mfailed\x1b[0m"), "{forced:?}");
+    assert!(
+        fixture
+            .run(&["--color", "always", "plot", "alpha", "-m", "val/loss"])
+            .ok()
+            .contains("\x1b[36m")
+    );
+    assert!(
+        !fixture
+            .run(&["--color", "never", "show"])
+            .ok()
+            .contains('\x1b')
+    );
+    // Colour never changes the text underneath.
+    let strip = |text: &str| {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    for args in [
+        vec!["ls"],
+        vec!["show", "alpha"],
+        vec!["compare", "alpha", "beta"],
+        vec!["weights", "alpha"],
+    ] {
+        let plain = fixture.run(&args).ok();
+        let mut with_colour = vec!["--color", "always"];
+        with_colour.extend(&args);
+        let coloured = strip(&fixture.run(&with_colour).ok());
+        // Relative ages can tick between the two invocations; compare shape.
+        assert_eq!(plain.lines().count(), coloured.lines().count(), "{args:?}");
+        assert_eq!(plain.lines().next(), coloured.lines().next(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    let fixture = Fixture::new("pipe");
+    let run = fixture.start("vision", "long", json!({}));
+    for i in 0..60_000 {
+        run.log([("train/loss", i as f64), ("train/acc", i as f64)]);
+    }
+    run.finish().unwrap();
+    // Like `ounce history --all | head -1`: megabytes of output, one line read.
+    let mut child = fixture
+        .command(&["history", "long", "--all"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert!(first.contains("train/loss=0"), "{first}");
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn the_store_is_found_from_a_subdirectory_or_the_environment() {
+    let fixture = Fixture::new("discover");
+    fixture.populate();
+    let deep = fixture.dir.join("src/models");
+    fs::create_dir_all(&deep).unwrap();
+    let binary = env!("CARGO_BIN_EXE_ounce");
+
+    let mut walking = Command::new(binary);
+    walking
+        .args(["path"])
+        .current_dir(&deep)
+        .env_remove("OUNCE_DIR")
+        .stdin(Stdio::null());
+    assert_eq!(
+        finish(walking).ok().trim(),
+        fixture.store_dir().to_str().unwrap()
+    );
+
+    let elsewhere = std::env::temp_dir();
+    let mut by_env = Command::new(binary);
+    by_env
+        .args(["ls"])
+        .current_dir(&elsewhere)
+        .env("OUNCE_DIR", fixture.store_dir())
+        .stdin(Stdio::null());
+    assert!(finish(by_env).ok().contains("alpha"));
+
+    let mut nowhere = Command::new(binary);
+    nowhere
+        .args(["ls"])
+        .current_dir("/")
+        .env_remove("OUNCE_DIR")
+        .stdin(Stdio::null());
+    finish(nowhere).fails_with("no ounce store found");
+
+    let run_dir = fixture.run(&["path", "alpha"]).ok();
+    assert!(Path::new(run_dir.trim()).join("metrics.jsonl").is_file());
+    let completions = fixture.run(&["completions", "zsh"]).ok();
+    assert!(completions.contains("#compdef ounce") && completions.contains("compare"));
+    assert!(fixture.run(&["completions", "bash"]).ok().contains("ounce"));
+}

@@ -48,10 +48,7 @@ pub(crate) fn random_id(len: usize) -> String {
 /// Replace `path` with `bytes` so that a reader sees either the old file or
 /// the new one, never a half-written file.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     fs::write(&tmp, bytes)?;
     match fs::rename(&tmp, path) {
@@ -123,7 +120,10 @@ mod tests {
         for id in &ids {
             assert_eq!(id.len(), 8);
             assert!(id.as_bytes()[0].is_ascii_lowercase());
-            assert!(id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            );
         }
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());

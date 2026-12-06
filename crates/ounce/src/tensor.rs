@@ -68,7 +68,7 @@ impl TensorStats {
 
     /// Statistics of a little-endian buffer, which need not be aligned.
     pub fn from_le_bytes(bytes: &[u8], dtype: Dtype, bins: usize) -> Result<TensorStats> {
-        if bytes.len() % dtype.size() != 0 {
+        if !bytes.len().is_multiple_of(dtype.size()) {
             return Err(Error::invalid(format!(
                 "buffer of {} bytes is not a whole number of {}-byte elements",
                 bytes.len(),
@@ -78,17 +78,15 @@ impl TensorStats {
         Ok(match dtype {
             Dtype::F32 => compute(
                 || {
-                    bytes
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
+                    let (chunks, _) = bytes.as_chunks::<4>();
+                    chunks.iter().map(|c| f32::from_le_bytes(*c) as f64)
                 },
                 bins,
             ),
             Dtype::F64 => compute(
                 || {
-                    bytes.chunks_exact(8).map(|c| {
-                        f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                    })
+                    let (chunks, _) = bytes.as_chunks::<8>();
+                    chunks.iter().map(|c| f64::from_le_bytes(*c))
                 },
                 bins,
             ),
@@ -276,7 +274,9 @@ mod tests {
 
     #[test]
     fn bytes_give_the_same_answer_as_typed_slices_even_unaligned() {
-        let data: Vec<f32> = (0..1000).map(|i| ((i * 37) % 101) as f32 / 7.0 - 5.0).collect();
+        let data: Vec<f32> = (0..1000)
+            .map(|i| ((i * 37) % 101) as f32 / 7.0 - 5.0)
+            .collect();
         let mut bytes = vec![0u8]; // shift by one byte to break alignment
         for v in &data {
             bytes.extend_from_slice(&v.to_le_bytes());
@@ -308,7 +308,10 @@ mod tests {
         // Same range, half the bins.
         assert_eq!(h.rebin(0.0, 4.0, 2), vec![4.0, 10.0]);
         // Same range, twice the bins: each source bin splits evenly.
-        assert_eq!(h.rebin(0.0, 4.0, 8), vec![2.0, 2.0, 0.0, 0.0, 4.0, 4.0, 1.0, 1.0]);
+        assert_eq!(
+            h.rebin(0.0, 4.0, 8),
+            vec![2.0, 2.0, 0.0, 0.0, 4.0, 4.0, 1.0, 1.0]
+        );
         // A wider range keeps all of it.
         let wide = h.rebin(-4.0, 8.0, 6);
         assert!(close(wide.iter().sum::<f64>(), 14.0), "{wide:?}");

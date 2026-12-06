@@ -203,12 +203,7 @@ mod tests {
     fn parses_nvidia_smi_csv() {
         let out = "0, 35, 2048, 24564, 55, 120.50\n1, [N/A], 512, 8192, [N/A], [N/A]\n";
         let values = parse_nvidia_smi(out);
-        let get = |name: &str| {
-            values
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| *v)
-        };
+        let get = |name: &str| values.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
         assert_eq!(get("gpu0/util"), Some(35.0));
         assert_eq!(get("gpu0/mem_gb"), Some(2.0));
         assert!((get("gpu0/mem").unwrap() - 100.0 * 2048.0 / 24564.0).abs() < 1e-9);
@@ -222,7 +217,9 @@ mod tests {
     #[test]
     fn ignores_unexpected_output() {
         assert!(parse_nvidia_smi("").is_empty());
-        assert!(parse_nvidia_smi("NVIDIA-SMI has failed because it couldn't communicate\n").is_empty());
+        assert!(
+            parse_nvidia_smi("NVIDIA-SMI has failed because it couldn't communicate\n").is_empty()
+        );
         assert!(parse_nvidia_smi("x, 1, 2, 3, 4, 5\n").is_empty());
     }
 }

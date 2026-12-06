@@ -15,8 +15,11 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{name}-{}-{:x}", std::process::id(), nanos()));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "{name}-{}-{:x}",
+            std::process::id(),
+            nanos()
+        ));
         fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
     }
@@ -148,7 +151,10 @@ fn the_digest_on_disk_matches_a_full_rescan() {
     let cached = Summary::load(&dir).unwrap();
     fs::remove_file(dir.join("summary.json")).unwrap();
     let rescanned = Summary::load(&dir).unwrap();
-    assert_eq!(cached.metrics_len, fs::metadata(dir.join("metrics.jsonl")).unwrap().len());
+    assert_eq!(
+        cached.metrics_len,
+        fs::metadata(dir.join("metrics.jsonl")).unwrap().len()
+    );
     assert_eq!(cached.records, rescanned.records);
     assert_eq!(cached.step, rescanned.step);
     assert_eq!(cached.metrics.len(), 3);
@@ -185,7 +191,9 @@ fn steps_count_up_and_follow_explicit_steps() {
     // After the end, logging is a quiet no-op.
     assert_eq!(run.log([("x", 1.0)]), 4);
 
-    let steps = only_run(run.store()).scalars().unwrap().series["x"].steps.clone();
+    let steps = only_run(run.store()).scalars().unwrap().series["x"]
+        .steps
+        .clone();
     assert_eq!(steps, [0, 1, 10, 11, 12, 3, 4]);
 }
 
@@ -200,7 +208,10 @@ fn many_threads_logging_at_once_lose_nothing() {
             let run = run.clone();
             std::thread::spawn(move || {
                 for i in 0..PER_THREAD {
-                    run.log_at(i, [(format!("t{thread}"), i as f64), ("shared".into(), 1.0)]);
+                    run.log_at(
+                        i,
+                        [(format!("t{thread}"), i as f64), ("shared".into(), 1.0)],
+                    );
                 }
             })
         })
@@ -218,7 +229,10 @@ fn many_threads_logging_at_once_lose_nothing() {
     for thread in 0..THREADS {
         let series = &scalars.series[&format!("t{thread}")];
         // Each thread's own values arrive complete and in order.
-        assert_eq!(series.values, (0..PER_THREAD).map(|i| i as f64).collect::<Vec<_>>());
+        assert_eq!(
+            series.values,
+            (0..PER_THREAD).map(|i| i as f64).collect::<Vec<_>>()
+        );
     }
     assert_eq!(info.summary.records, THREADS * PER_THREAD);
     assert_eq!(info.summary.metrics["shared"].count, THREADS * PER_THREAD);
@@ -257,7 +271,10 @@ fn a_running_run_can_be_read_while_it_is_written() {
         if only_run(&store).scalars().unwrap().series["loss"].len() == 51 {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "value never reached the disk");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "value never reached the disk"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     run.finish().unwrap();
@@ -287,7 +304,10 @@ fn a_run_whose_process_is_gone_reads_as_crashed() {
     })
     .unwrap();
     let info = RunInfo::load(&dir).unwrap();
-    assert_eq!(info.status_at(info.summary.heartbeat + 1.0), Status::Crashed);
+    assert_eq!(
+        info.status_at(info.summary.heartbeat + 1.0),
+        Status::Crashed
+    );
     // Its runtime stops at the last sign of life instead of growing forever.
     let runtime = info.runtime_at(ended + 10_000.0);
     assert!((0.0..5.0).contains(&runtime), "{runtime}");
@@ -297,7 +317,10 @@ fn a_run_whose_process_is_gone_reads_as_crashed() {
     let info = RunInfo::load(&dir).unwrap();
     let beat = info.summary.heartbeat;
     assert_eq!(info.status_at(beat + 5.0), Status::Running);
-    assert_eq!(info.status_at(beat + ounce::STALE_AFTER_SECS + 1.0), Status::Crashed);
+    assert_eq!(
+        info.status_at(beat + ounce::STALE_AFTER_SECS + 1.0),
+        Status::Crashed
+    );
 
     // This machine, live process (ours): running while the heartbeat is fresh.
     update_meta(&dir, |m| {
@@ -388,7 +411,10 @@ fn resume_continues_the_same_run() {
 
     let info = RunInfo::load(&dir).unwrap();
     assert_eq!(info.meta.resumes, 1);
-    assert_eq!(info.meta.config, *json!({"lr": 0.1, "epochs": 2}).as_object().unwrap());
+    assert_eq!(
+        info.meta.config,
+        *json!({"lr": 0.1, "epochs": 2}).as_object().unwrap()
+    );
     assert_eq!(info.meta.tags, ["a", "b"]);
     assert!(info.meta.runtime >= first_runtime);
     assert!(info.meta.started > info.meta.created);
@@ -438,23 +464,33 @@ fn artifacts_are_versioned_deduplicated_and_restorable() {
     let v0 = run
         .log_artifact(&model, ArtifactOptions::named("model").kind("model"))
         .unwrap();
-    assert_eq!((v0.version, v0.size, v0.stored, v0.is_dir), (0, 100_000, true, false));
+    assert_eq!(
+        (v0.version, v0.size, v0.stored, v0.is_dir),
+        (0, 100_000, true, false)
+    );
     assert_eq!(v0.s, Some(5));
     assert_eq!(v0.files[0].path, "model.bin");
     assert_eq!(v0.files[0].sha256, ounce::hash_file(&model).unwrap().0);
 
     // Same bytes again: still v0. New bytes: v1.
-    let again = run.log_artifact(&model, ArtifactOptions::named("model")).unwrap();
+    let again = run
+        .log_artifact(&model, ArtifactOptions::named("model"))
+        .unwrap();
     assert_eq!(again.version, 0);
     fs::write(&model, vec![8u8; 50_000]).unwrap();
     let v1 = run
-        .log_artifact(&model, ArtifactOptions::named("model").alias("best").step(9))
+        .log_artifact(
+            &model,
+            ArtifactOptions::named("model").alias("best").step(9),
+        )
         .unwrap();
     assert_eq!((v1.version, v1.s), (1, Some(9)));
     assert_ne!(v1.digest, v0.digest);
 
     // The default name is the file name; a second name shares stored bytes.
-    let copy = run.log_artifact(&model, ArtifactOptions::default()).unwrap();
+    let copy = run
+        .log_artifact(&model, ArtifactOptions::default())
+        .unwrap();
     assert_eq!((copy.name.as_str(), copy.version), ("model.bin", 0));
 
     // A directory, with nesting.
@@ -476,14 +512,32 @@ fn artifacts_are_versioned_deduplicated_and_restorable() {
     assert!(!reference.stored);
 
     // Bad input is refused.
-    assert!(run.log_artifact(work.join("missing"), ArtifactOptions::default()).is_err());
-    assert!(run.log_artifact(&model, ArtifactOptions::named("a b")).is_err());
-    assert!(run.log_artifact(&model, ArtifactOptions::named("m").alias("latest")).is_err());
-    assert!(run.log_artifact(&model, ArtifactOptions::named("m").alias("v3")).is_err());
+    assert!(
+        run.log_artifact(work.join("missing"), ArtifactOptions::default())
+            .is_err()
+    );
+    assert!(
+        run.log_artifact(&model, ArtifactOptions::named("a b"))
+            .is_err()
+    );
+    assert!(
+        run.log_artifact(&model, ArtifactOptions::named("m").alias("latest"))
+            .is_err()
+    );
+    assert!(
+        run.log_artifact(&model, ArtifactOptions::named("m").alias("v3"))
+            .is_err()
+    );
     fs::create_dir_all(work.join("empty")).unwrap();
-    assert!(run.log_artifact(work.join("empty"), ArtifactOptions::default()).is_err());
+    assert!(
+        run.log_artifact(work.join("empty"), ArtifactOptions::default())
+            .is_err()
+    );
     run.finish().unwrap();
-    assert!(run.log_artifact(&model, ArtifactOptions::default()).is_err());
+    assert!(
+        run.log_artifact(&model, ArtifactOptions::default())
+            .is_err()
+    );
 
     let store = Store::at(scratch.store());
     let info = only_run(&store);
@@ -518,7 +572,10 @@ fn artifacts_are_versioned_deduplicated_and_restorable() {
 
     let ckpt = ounce::select(&records, "ckpt").unwrap();
     ounce::restore(&store, ckpt, &out.join("ckpt-copy"), false).unwrap();
-    assert_eq!(fs::read(out.join("ckpt-copy/nested/weights.bin")).unwrap(), vec![1u8; 10]);
+    assert_eq!(
+        fs::read(out.join("ckpt-copy/nested/weights.bin")).unwrap(),
+        vec![1u8; 10]
+    );
 
     // A reference restores from its source while that is unchanged...
     let big_record = ounce::select(&records, "big").unwrap();
@@ -526,7 +583,10 @@ fn artifacts_are_versioned_deduplicated_and_restorable() {
     // ...and refuses once the source no longer matches.
     fs::write(&big, vec![4u8; 1000]).unwrap();
     let changed = ounce::restore(&store, big_record, &out.join("big2.bin"), false).unwrap_err();
-    assert!(changed.to_string().contains("no longer matches"), "{changed}");
+    assert!(
+        changed.to_string().contains("no longer matches"),
+        "{changed}"
+    );
     assert!(!out.join("big2.bin").exists());
     fs::remove_file(&big).unwrap();
     let gone = ounce::restore(&store, big_record, &out.join("big3.bin"), false).unwrap_err();
@@ -549,16 +609,28 @@ fn artifact_versions_continue_after_a_resume() {
     let file = scratch.0.join("w.bin");
     fs::write(&file, b"one").unwrap();
     let run = scratch.init("p").id("r").start().unwrap();
-    run.log_artifact(&file, ArtifactOptions::named("w")).unwrap();
+    run.log_artifact(&file, ArtifactOptions::named("w"))
+        .unwrap();
     fs::write(&file, b"two").unwrap();
-    run.log_artifact(&file, ArtifactOptions::named("w")).unwrap();
+    run.log_artifact(&file, ArtifactOptions::named("w"))
+        .unwrap();
     run.finish().unwrap();
 
     let run = scratch.init("p").resume("r").start().unwrap();
     // Unchanged since the last version: no new version.
-    assert_eq!(run.log_artifact(&file, ArtifactOptions::named("w")).unwrap().version, 1);
+    assert_eq!(
+        run.log_artifact(&file, ArtifactOptions::named("w"))
+            .unwrap()
+            .version,
+        1
+    );
     fs::write(&file, b"three").unwrap();
-    assert_eq!(run.log_artifact(&file, ArtifactOptions::named("w")).unwrap().version, 2);
+    assert_eq!(
+        run.log_artifact(&file, ArtifactOptions::named("w"))
+            .unwrap()
+            .version,
+        2
+    );
     run.finish().unwrap();
     let versions: Vec<u32> = only_run(run.store())
         .artifacts()
@@ -587,8 +659,18 @@ fn tensor_statistics_round_trip() {
 
     let tensors = only_run(run.store()).tensors().unwrap();
     assert_eq!(tensors.len(), 2);
-    assert_eq!((tensors[0].name.as_str(), tensors[0].kind.as_str(), tensors[0].s), ("fc1.weight", "weight", 3));
-    assert_eq!(tensors[0].stats, TensorStats::from_f32(&weights, ounce::DEFAULT_BINS));
+    assert_eq!(
+        (
+            tensors[0].name.as_str(),
+            tensors[0].kind.as_str(),
+            tensors[0].s
+        ),
+        ("fc1.weight", "weight", 3)
+    );
+    assert_eq!(
+        tensors[0].stats,
+        TensorStats::from_f32(&weights, ounce::DEFAULT_BINS)
+    );
     assert_eq!(tensors[0].shape, [1000]);
     assert_eq!(tensors[0].stats.hist.total(), 1000);
     assert_eq!((tensors[1].s, tensors[1].stats.nan), (7, 1));
@@ -613,14 +695,28 @@ fn a_write_failure_is_reported_instead_of_hidden() {
     // Logging stays harmless, and the end of the run says what went wrong.
     run.log([("x", 3.0)]);
     let finished = run.finish();
-    assert!(matches!(finished, Err(Error::Background(_))), "{finished:?}");
+    assert!(
+        matches!(finished, Err(Error::Background(_))),
+        "{finished:?}"
+    );
 }
 
 #[test]
 fn runs_are_found_by_friendly_references() {
     let scratch = Scratch::new("pick");
-    for (id, name) in [("aaa111", "first"), ("aab222", "second"), ("bbb333", "second")] {
-        scratch.init("p").id(id).name(name).start().unwrap().finish().unwrap();
+    for (id, name) in [
+        ("aaa111", "first"),
+        ("aab222", "second"),
+        ("bbb333", "second"),
+    ] {
+        scratch
+            .init("p")
+            .id(id)
+            .name(name)
+            .start()
+            .unwrap()
+            .finish()
+            .unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
     let store = Store::at(scratch.store());
@@ -666,8 +762,15 @@ fn stores_are_discovered_by_walking_up() {
     assert!(found.runs().unwrap().is_empty());
 
     let not_a_store = Store::find(Some(&deep)).unwrap_err();
-    assert!(not_a_store.to_string().contains("not an ounce store"), "{not_a_store}");
-    assert!(Store::find_or_create(Some(&deep.join("custom"))).unwrap().exists());
+    assert!(
+        not_a_store.to_string().contains("not an ounce store"),
+        "{not_a_store}"
+    );
+    assert!(
+        Store::find_or_create(Some(&deep.join("custom")))
+            .unwrap()
+            .exists()
+    );
 }
 
 #[test]
@@ -682,7 +785,11 @@ fn a_detached_handle_does_nothing() {
     run.log([("x", 2.0)]);
     run.finish().unwrap();
     let info = only_run(run.store());
-    assert_eq!(info.status(), Status::Running, "the run still belongs to its owner");
+    assert_eq!(
+        info.status(),
+        Status::Running,
+        "the run still belongs to its owner"
+    );
     assert_eq!(info.scalars().unwrap().series["x"].values, [1.0]);
 }
 
@@ -704,14 +811,24 @@ fn system_load_is_sampled_in_the_background() {
         if system.get("cpu").is_some_and(|s| s.len() >= 2) {
             break system;
         }
-        assert!(std::time::Instant::now() < deadline, "no system samples appeared");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no system samples appeared"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     run.finish().unwrap();
 
     let cpu = system.get("cpu").unwrap();
-    assert!(cpu.values.iter().all(|v| (0.0..=100.0).contains(v)), "{:?}", cpu.values);
-    assert!(cpu.steps.iter().all(|&s| s == 4), "samples carry the run's step");
+    assert!(
+        cpu.values.iter().all(|v| (0.0..=100.0).contains(v)),
+        "{:?}",
+        cpu.values
+    );
+    assert!(
+        cpu.steps.iter().all(|&s| s == 4),
+        "samples carry the run's step"
+    );
     let mem = system.get("mem").unwrap();
     assert!(mem.values.iter().all(|v| *v > 0.0 && *v <= 100.0));
     assert!(system.get("mem_gb").unwrap().values[0] > 0.0);

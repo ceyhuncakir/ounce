@@ -1,0 +1,492 @@
+//! `ounce ls` and `ounce compare`.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
+use ounce::{RunInfo, flatten};
+use serde_json::{Map, Value, json};
+
+use super::{aggregate, filter_runs, metric_names, status_paint};
+use crate::Ctx;
+use crate::cli::{Agg, CompareArgs, LsArgs};
+use crate::fmt;
+use crate::series;
+use crate::style::{Align, Cell, Column, Paint, Table, truncate};
+
+fn split_keys(keys: &[String]) -> Vec<&str> {
+    keys.iter()
+        .flat_map(|k| k.split(','))
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+fn config_value(run: &RunInfo, key: &str) -> Option<Value> {
+    flatten(&run.meta.config)
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+fn metric_value(run: &RunInfo, name: &str, agg: Agg) -> Option<f64> {
+    run.summary
+        .metrics
+        .get(name)
+        .and_then(|m| aggregate(m, agg))
+}
+
+/// Order values with missing ones last, whichever way the rest is sorted.
+fn compare_present<T>(
+    a: Option<T>,
+    b: Option<T>,
+    reverse: bool,
+    cmp: impl Fn(&T, &T) -> Ordering,
+) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let order = cmp(&a, &b);
+            if reverse { order.reverse() } else { order }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn sort_runs(
+    runs: &mut [RunInfo],
+    key: Option<&str>,
+    reverse: bool,
+    agg: Agg,
+    now: f64,
+) -> Result<()> {
+    let by_text = |runs: &mut [RunInfo], text: &dyn Fn(&RunInfo) -> String| {
+        runs.sort_by(|a, b| {
+            let order = text(a).to_lowercase().cmp(&text(b).to_lowercase());
+            if reverse { order.reverse() } else { order }
+        });
+    };
+    let by_number = |runs: &mut [RunInfo], number: &dyn Fn(&RunInfo) -> Option<f64>| {
+        runs.sort_by(|a, b| compare_present(number(a), number(b), reverse, |x, y| x.total_cmp(y)));
+    };
+    match key.unwrap_or("created") {
+        // Runs arrive newest first; that is the natural order for "created".
+        "created" | "started" => {
+            if reverse {
+                runs.reverse();
+            }
+        }
+        "name" => by_text(runs, &|r| r.meta.name.clone()),
+        "project" => by_text(runs, &|r| r.meta.project.clone()),
+        "status" | "state" => by_text(runs, &|r| r.status_at(now).to_string()),
+        "runtime" => by_number(runs, &|r| Some(r.runtime_at(now))),
+        "step" => by_number(runs, &|r| r.last_step().map(|s| s as f64)),
+        key => {
+            let names = metric_names(runs);
+            let chosen = series::select(&names, &[key.to_owned()]);
+            let metric = match chosen.as_slice() {
+                [one] => one.to_string(),
+                [] => bail!(
+                    "cannot sort by '{key}': not a field (created, name, project, status, runtime, step) or a logged metric"
+                ),
+                many => bail!(
+                    "'{key}' matches several metrics ({}); name one exactly",
+                    many.join(", ")
+                ),
+            };
+            by_number(runs, &|r| metric_value(r, &metric, agg));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_json(run: &RunInfo, now: f64) -> Value {
+    let metrics: Map<String, Value> = run
+        .summary
+        .metrics
+        .iter()
+        .map(|(name, m)| {
+            (
+                name.clone(),
+                json!({
+                    "last": m.last, "last_step": m.last_step,
+                    "min": m.min(), "min_step": m.min_step,
+                    "max": m.max(), "max_step": m.max_step,
+                    "mean": m.mean(), "count": m.total(), "nonfinite": m.nonfinite,
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "id": run.meta.id,
+        "name": run.meta.name,
+        "project": run.meta.project,
+        "status": run.status_at(now).as_str(),
+        "created": run.meta.created,
+        "ended": run.meta.ended,
+        "runtime": run.runtime_at(now),
+        "step": run.last_step(),
+        "tags": run.meta.tags,
+        "notes": run.meta.notes,
+        "config": run.meta.config,
+        "summary": run.meta.summary,
+        "metrics": metrics,
+        "dir": run.dir,
+    })
+}
+
+pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
+    let store = ctx.store()?;
+    let all = store.runs()?;
+    let total = all.len();
+    let mut runs = filter_runs(all, &args.filter, ctx.now)?;
+    sort_runs(
+        &mut runs,
+        args.sort.as_deref(),
+        args.reverse,
+        args.agg,
+        ctx.now,
+    )?;
+    let matched = runs.len();
+    if !args.all {
+        runs.truncate(args.limit);
+    }
+
+    if args.json {
+        let list: Vec<Value> = runs.iter().map(|r| run_json(r, ctx.now)).collect();
+        writeln!(ctx.out, "{}", serde_json::to_string_pretty(&list)?)?;
+        return Ok(());
+    }
+    if runs.is_empty() {
+        let message = if total == 0 {
+            format!("no runs yet in {}", store.root().display())
+        } else {
+            format!("none of the {total} runs match")
+        };
+        writeln!(ctx.out, "{}", ctx.style.dim(&message))?;
+        return Ok(());
+    }
+
+    let cells = |f: &dyn Fn(&RunInfo) -> Cell| -> Vec<Cell> { runs.iter().map(f).collect() };
+    let mut columns = vec![
+        Column::new(
+            "ID",
+            Align::Left,
+            cells(&|r| Cell::painted(&r.meta.id, Paint::DIM)),
+        ),
+        Column::new(
+            "NAME",
+            Align::Left,
+            cells(&|r| Cell::new(truncate(&r.meta.name, 28))),
+        ),
+    ];
+    // The project is only worth a column when the listed runs differ in it.
+    if runs.iter().any(|r| r.meta.project != runs[0].meta.project) {
+        columns.push(Column::new(
+            "PROJECT",
+            Align::Left,
+            cells(&|r| Cell::new(truncate(&r.meta.project, 20))),
+        ));
+    }
+    columns.push(Column::new(
+        "STATE",
+        Align::Left,
+        cells(&|r| {
+            let status = r.status_at(ctx.now);
+            Cell::painted(status.as_str(), status_paint(status))
+        }),
+    ));
+    columns.push(Column::new(
+        "STARTED",
+        Align::Left,
+        cells(&|r| Cell::new(fmt::ago(ctx.now, r.meta.created))),
+    ));
+    columns.push(Column::new(
+        "RUNTIME",
+        Align::Right,
+        cells(&|r| Cell::new(fmt::duration(r.runtime_at(ctx.now)))),
+    ));
+    columns.push(Column::new(
+        "STEP",
+        Align::Right,
+        cells(&|r| Cell::new(r.last_step().map(fmt::count).unwrap_or_else(|| "-".into()))),
+    ));
+
+    for key in split_keys(&args.config) {
+        columns.push(Column::new(
+            key,
+            Align::Right,
+            cells(&|r| match config_value(r, key) {
+                Some(v) => Cell::new(truncate(&fmt::value(&v), 24)),
+                None => Cell::painted("-", Paint::DIM),
+            }),
+        ));
+    }
+
+    // Metric columns: the ones asked for, or as many of the most widely
+    // logged ones as the terminal has room for.
+    let names = metric_names(&runs);
+    let explicit = !args.metrics.is_empty();
+    let chosen: Vec<&str> = if explicit {
+        let chosen = series::select(&names, &args.metrics);
+        if chosen.is_empty() {
+            bail!(
+                "no metric matches {:?} (logged: {})",
+                args.metrics.join(","),
+                names.join(", ")
+            );
+        }
+        chosen
+    } else {
+        let mut by_spread: Vec<(&str, usize)> = names
+            .iter()
+            .map(|name| {
+                (
+                    *name,
+                    runs.iter()
+                        .filter(|r| r.summary.metrics.contains_key(*name))
+                        .count(),
+                )
+            })
+            .collect();
+        by_spread.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        by_spread.into_iter().map(|(name, _)| name).collect()
+    };
+    let mut used: usize = columns.iter().map(|c| c.width() + 2).sum();
+    let mut hidden = 0;
+    for name in chosen {
+        let column = Column::new(
+            name,
+            Align::Right,
+            cells(&|r| match metric_value(r, name, args.agg) {
+                Some(v) if v.is_finite() => Cell::new(fmt::num(v)),
+                Some(v) => Cell::painted(fmt::num(v), Paint::RED),
+                None => Cell::painted("-", Paint::DIM),
+            }),
+        );
+        let needed = column.width() + 2;
+        if explicit || used + needed <= ctx.width + 2 {
+            used += needed;
+            columns.push(column);
+        } else {
+            hidden += 1;
+        }
+    }
+    if runs.iter().any(|r| !r.meta.tags.is_empty()) {
+        let column = Column::new(
+            "TAGS",
+            Align::Left,
+            cells(&|r| Cell::painted(truncate(&r.meta.tags.join(","), 24), Paint::CYAN)),
+        );
+        if used + column.width() <= ctx.width {
+            columns.push(column);
+        }
+    }
+
+    write!(
+        ctx.out,
+        "{}",
+        Table::from_columns(columns).render(&ctx.style)
+    )?;
+    let mut notes = Vec::new();
+    if matched > runs.len() {
+        notes.push(format!(
+            "{} of {matched} runs shown (-a for all)",
+            runs.len()
+        ));
+    }
+    if hidden > 0 {
+        notes.push(format!(
+            "{hidden} more metric{} (-m to choose)",
+            if hidden == 1 { "" } else { "s" }
+        ));
+    }
+    if args.agg != Agg::Last {
+        notes.push(format!(
+            "metric columns show the {}",
+            format!("{:?}", args.agg).to_lowercase()
+        ));
+    }
+    if !notes.is_empty() {
+        writeln!(ctx.out, "{}", ctx.style.dim(&notes.join(" · ")))?;
+    }
+    Ok(())
+}
+
+pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
+    let store = ctx.store()?;
+    let all = store.runs()?;
+    let runs: Vec<RunInfo> = if args.runs.is_empty() {
+        if all.len() < 2 {
+            bail!(
+                "comparing needs at least two runs; this store has {}",
+                all.len()
+            );
+        }
+        all.into_iter().take(2).collect()
+    } else {
+        if args.runs.len() < 2 {
+            bail!("give at least two runs to compare");
+        }
+        let mut picked = Vec::new();
+        for reference in &args.runs {
+            picked.push(all[ounce::pick(&all, reference)?].clone());
+        }
+        picked
+    };
+
+    let mut table = Table::new().column("", Align::Left);
+    for run in &runs {
+        table.add_column(truncate(&run.meta.name, 24), Align::Right);
+    }
+    let row = |label: &str, paint: Paint, values: Vec<Cell>| -> Vec<Cell> {
+        let mut cells = vec![Cell::painted(label, paint)];
+        cells.extend(values);
+        cells
+    };
+    let section = |title: &str| -> Vec<Cell> {
+        let mut cells = vec![Cell::painted(title, Paint::BOLD)];
+        cells.extend(runs.iter().map(|_| Cell::new("")));
+        cells
+    };
+    let each = |f: &dyn Fn(&RunInfo) -> Cell| -> Vec<Cell> { runs.iter().map(f).collect() };
+
+    table.row(row(
+        "id",
+        Paint::DIM,
+        each(&|r| Cell::painted(&r.meta.id, Paint::DIM)),
+    ));
+    table.row(row(
+        "project",
+        Paint::DIM,
+        each(&|r| Cell::new(&r.meta.project)),
+    ));
+    table.row(row(
+        "state",
+        Paint::DIM,
+        each(&|r| {
+            let status = r.status_at(ctx.now);
+            Cell::painted(status.as_str(), status_paint(status))
+        }),
+    ));
+    table.row(row(
+        "started",
+        Paint::DIM,
+        each(&|r| Cell::new(fmt::ago(ctx.now, r.meta.created))),
+    ));
+    table.row(row(
+        "runtime",
+        Paint::DIM,
+        each(&|r| Cell::new(fmt::duration(r.runtime_at(ctx.now)))),
+    ));
+    table.row(row(
+        "step",
+        Paint::DIM,
+        each(&|r| Cell::new(r.last_step().map(fmt::count).unwrap_or_else(|| "-".into()))),
+    ));
+
+    // Config: by default only what sets the runs apart.
+    let configs: Vec<BTreeMap<String, Value>> = runs
+        .iter()
+        .map(|r| flatten(&r.meta.config).into_iter().collect())
+        .collect();
+    let mut keys: Vec<&String> = configs.iter().flat_map(|c| c.keys()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let differs = |key: &String| configs.iter().any(|c| c.get(key) != configs[0].get(key));
+    let shown: Vec<&String> = keys
+        .iter()
+        .copied()
+        .filter(|k| args.all || differs(k))
+        .collect();
+    let same = keys.len() - keys.iter().filter(|k| differs(k)).count();
+    if !keys.is_empty() {
+        table.row(section(""));
+        table.row(section(if args.all {
+            "config"
+        } else {
+            "config (differences)"
+        }));
+        for key in &shown {
+            let paint = if differs(key) {
+                Paint::PLAIN
+            } else {
+                Paint::DIM
+            };
+            table.row(row(
+                key,
+                Paint::DIM,
+                configs
+                    .iter()
+                    .map(|c| match c.get(*key) {
+                        Some(v) => Cell::painted(truncate(&fmt::value(v), 24), paint),
+                        None => Cell::painted("-", Paint::DIM),
+                    })
+                    .collect(),
+            ));
+        }
+        if shown.is_empty() {
+            table.row(row("(identical)", Paint::DIM, each(&|_| Cell::new(""))));
+        }
+    }
+
+    let names = metric_names(&runs);
+    let chosen = series::select(&names, &args.metrics);
+    if !args.metrics.is_empty() && chosen.is_empty() {
+        bail!(
+            "no metric matches {:?} (logged: {})",
+            args.metrics.join(","),
+            names.join(", ")
+        );
+    }
+    if !chosen.is_empty() {
+        table.row(section(""));
+        table.row(section(&format!(
+            "metrics ({})",
+            format!("{:?}", args.agg).to_lowercase()
+        )));
+        for name in chosen {
+            table.row(row(
+                name,
+                Paint::DIM,
+                each(&|r| match metric_value(r, name, args.agg) {
+                    Some(v) if v.is_finite() => Cell::new(fmt::num(v)),
+                    Some(v) => Cell::painted(fmt::num(v), Paint::RED),
+                    None => Cell::painted("-", Paint::DIM),
+                }),
+            ));
+        }
+    }
+
+    // Pinned summary values, when any run has them.
+    let mut pinned: Vec<&String> = runs.iter().flat_map(|r| r.meta.summary.keys()).collect();
+    pinned.sort_unstable();
+    pinned.dedup();
+    if !pinned.is_empty() {
+        table.row(section(""));
+        table.row(section("summary"));
+        for key in pinned {
+            table.row(row(
+                key,
+                Paint::DIM,
+                each(&|r| match r.meta.summary.get(key) {
+                    Some(v) => Cell::new(truncate(&fmt::value(v), 24)),
+                    None => Cell::painted("-", Paint::DIM),
+                }),
+            ));
+        }
+    }
+
+    write!(ctx.out, "{}", table.render(&ctx.style))?;
+    if !args.all && same > 0 {
+        writeln!(
+            ctx.out,
+            "{}",
+            ctx.style.dim(&format!(
+                "{same} config values are the same in every run (-a to show)"
+            ))
+        )?;
+    }
+    Ok(())
+}

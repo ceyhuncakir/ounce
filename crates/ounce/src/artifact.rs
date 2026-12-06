@@ -202,7 +202,7 @@ pub(crate) fn ingest(store: &Store, source: &Path, keep: bool) -> Result<Ingeste
         digest.update(rel.as_bytes());
         digest.update([0]);
         digest.update(sha256.as_bytes());
-        digest.update([b'\n']);
+        digest.update(b"\n");
         total += size;
         files.push(ArtifactFile {
             path: rel,
@@ -291,9 +291,9 @@ pub fn restore(
                 file.path
             )));
         }
-        let target = if record.is_dir {
-            dest.join(&file.path)
-        } else if dest.is_dir() {
+        // A lone file may be given its final name; anything else lands
+        // inside `dest` under its recorded path.
+        let target = if record.is_dir || dest.is_dir() {
             dest.join(&file.path)
         } else {
             dest.to_path_buf()
@@ -407,7 +407,12 @@ mod tests {
         assert!(missing.contains("data, model"), "{missing}");
         assert!(select(&records, "model:v9").is_err());
         assert!(select(&records, "model:worst").is_err());
-        assert!(select(&[], "model").unwrap_err().to_string().contains("no artifacts"));
+        assert!(
+            select(&[], "model")
+                .unwrap_err()
+                .to_string()
+                .contains("no artifacts")
+        );
     }
 
     #[test]

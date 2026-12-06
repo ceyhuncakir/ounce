@@ -60,7 +60,9 @@ pub(crate) enum Msg {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere must not stop a run from being closed properly.
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -247,17 +249,14 @@ impl Init {
         if let Some(problem) = &self.problem {
             return Err(Error::invalid(problem.clone()));
         }
-        if let Some(id) = &self.id {
-            if !valid_ident(id) {
-                return Err(Error::invalid(format!(
-                    "run id '{id}' may only contain letters, digits, '.', '_' and '-' (at most 64)"
-                )));
-            }
+        if let Some(id) = self.id.as_deref().filter(|id| !valid_ident(id)) {
+            return Err(Error::invalid(format!(
+                "run id '{id}' may only contain letters, digits, '.', '_' and '-' (at most 64)"
+            )));
         }
-        if let Some(name) = &self.name {
-            if name.trim().is_empty() || name.chars().any(char::is_control) {
-                return Err(Error::invalid("run name must be visible text on one line"));
-            }
+        let unusable = |name: &str| name.trim().is_empty() || name.chars().any(char::is_control);
+        if self.name.as_deref().is_some_and(unusable) {
+            return Err(Error::invalid("run name must be visible text on one line"));
         }
         let store = Store::find_or_create(self.store.as_deref())?;
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -377,9 +376,7 @@ impl Init {
             }
         }
 
-        let last_step = Arc::new(AtomicI64::new(
-            summary.step.map(|s| s as i64).unwrap_or(-1),
-        ));
+        let last_step = Arc::new(AtomicI64::new(summary.step.map(|s| s as i64).unwrap_or(-1)));
         let error = Arc::new(Mutex::new(None));
         let writer = Writer::open(
             dir.clone(),
@@ -742,7 +739,11 @@ impl Run {
         }
         for alias in &options.aliases {
             let looks_like_version = alias == "latest"
-                || alias.strip_prefix('v').unwrap_or(alias).parse::<u32>().is_ok();
+                || alias
+                    .strip_prefix('v')
+                    .unwrap_or(alias)
+                    .parse::<u32>()
+                    .is_ok();
             if !valid_ident(alias) || looks_like_version {
                 return Err(Error::invalid(format!(
                     "'{alias}' cannot be used as an artifact alias"
@@ -970,7 +971,9 @@ impl Writer {
             .metrics
             .open()
             .map_err(|e| Error::io(writer.dir.join(METRICS_FILE), e))?;
-        writer.write_summary().map_err(|e| Error::io(&writer.dir, e))?;
+        writer
+            .write_summary()
+            .map_err(|e| Error::io(&writer.dir, e))?;
         Ok(writer)
     }
 

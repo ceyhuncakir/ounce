@@ -1,0 +1,429 @@
+//! The command line's shape: every command, flag and help text.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ounce",
+    version,
+    about = "Track machine learning runs in plain files and read them in the terminal.",
+    long_about = "Track machine learning runs in plain files and read them in the terminal.\n\n\
+        Runs are recorded by the ounce library (Python or Rust) into a .ounce directory.\n\
+        This command lists, compares and plots them. There is no server and no account.",
+    after_help = "A RUN can be: latest, @N (N-th newest), a run id or name, or a unique prefix of either.\n\
+        Commands that take one run use the latest when none is given.",
+    propagate_version = true,
+    max_term_width = 100
+)]
+pub struct Cli {
+    /// Store directory [default: $OUNCE_DIR, else the nearest .ounce here or above]
+    #[arg(short = 'd', long, global = true, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// When to use colour
+    #[arg(long, global = true, value_enum, default_value_t = ColorWhen::Auto, value_name = "WHEN")]
+    pub color: ColorWhen,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
+
+/// Which digest of a metric to show.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Agg {
+    /// The most recent value
+    #[default]
+    Last,
+    Min,
+    Max,
+    Mean,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum XChoice {
+    #[default]
+    Step,
+    /// Time since the run started
+    Time,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// List runs, newest first
+    #[command(visible_alias = "list")]
+    Ls(LsArgs),
+    /// Show one run: metadata, config, metric digest, artifacts
+    Show(ShowArgs),
+    /// Plot metrics as line charts
+    Plot(PlotArgs),
+    /// Compare the config and results of runs side by side
+    Compare(CompareArgs),
+    /// Print logged metric values, oldest to newest
+    #[command(visible_alias = "tail")]
+    History(HistoryArgs),
+    /// Print a run's events
+    Events(EventsArgs),
+    /// Show statistics of weights and gradients
+    Weights(WeightsArgs),
+    /// List a run's artifacts
+    Artifacts(ArtifactsArgs),
+    /// Copy an artifact out of the store
+    Get(GetArgs),
+    /// Open the live dashboard
+    #[command(visible_alias = "watch")]
+    Ui(UiArgs),
+    /// Add or remove tags on a run
+    Tag(TagArgs),
+    /// Set a run's notes
+    Note(NoteArgs),
+    /// Give a run a new name
+    Rename(RenameArgs),
+    /// Delete runs
+    Rm(RmArgs),
+    /// Delete artifact contents that no run refers to
+    Gc(GcArgs),
+    /// Print the directory of the store, or of a run
+    Path(PathArgs),
+    /// Print a shell completion script
+    Completions(CompletionsArgs),
+}
+
+/// Narrow a list of runs.
+#[derive(Args, Debug, Default, Clone)]
+pub struct RunFilter {
+    /// Only runs of this project
+    #[arg(short, long)]
+    pub project: Option<String>,
+    /// Only runs in this state: running, finished, failed, interrupted, crashed
+    #[arg(short, long)]
+    pub status: Option<String>,
+    /// Only runs with this tag (repeat to require several)
+    #[arg(short, long)]
+    pub tag: Vec<String>,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct LsArgs {
+    #[command(flatten)]
+    pub filter: RunFilter,
+    /// Show at most this many runs
+    #[arg(short = 'n', long, default_value_t = 20)]
+    pub limit: usize,
+    /// Show every run
+    #[arg(short, long)]
+    pub all: bool,
+    /// Metric columns (names, words or globs; comma-separated or repeated)
+    #[arg(short, long, value_name = "PATTERN")]
+    pub metrics: Vec<String>,
+    /// Config columns, by dotted key (comma-separated or repeated)
+    #[arg(short, long, value_name = "KEY")]
+    pub config: Vec<String>,
+    /// Sort by created, name, project, status, runtime, step, or a metric (smallest first)
+    #[arg(long, value_name = "KEY")]
+    pub sort: Option<String>,
+    /// Reverse the order
+    #[arg(short, long)]
+    pub reverse: bool,
+    /// Which value of each metric to show
+    #[arg(long, value_enum, default_value_t = Agg::Last)]
+    pub agg: Agg,
+    /// Print JSON instead of a table
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ShowArgs {
+    /// Run to show [default: latest]
+    pub run: Option<String>,
+    /// Print JSON instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct PlotArgs {
+    /// Runs to draw, one line each [default: latest]
+    pub runs: Vec<String>,
+    /// Metrics to plot (names, words or globs) [default: all]
+    #[arg(short, long, value_name = "PATTERN")]
+    pub metrics: Vec<String>,
+    /// Smoothing from 0 (none) to just under 1 (heavy)
+    #[arg(short, long, default_value_t = 0.0, value_name = "WEIGHT")]
+    pub smooth: f64,
+    /// Logarithmic vertical axis
+    #[arg(short, long)]
+    pub log: bool,
+    /// Horizontal axis
+    #[arg(short, long, value_enum, default_value_t = XChoice::Step)]
+    pub x: XChoice,
+    /// Plot CPU, memory and GPU load instead of logged metrics
+    #[arg(long)]
+    pub system: bool,
+    /// Chart height in lines
+    #[arg(long, default_value_t = 14, value_name = "LINES")]
+    pub height: u16,
+    /// Chart width in columns [default: the terminal's width]
+    #[arg(long, value_name = "COLUMNS")]
+    pub width: Option<u16>,
+    /// Draw at most this many charts
+    #[arg(long, default_value_t = 12, value_name = "N")]
+    pub max_charts: usize,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct CompareArgs {
+    /// Runs to compare [default: the two newest]
+    pub runs: Vec<String>,
+    /// Metrics to include (names, words or globs) [default: all]
+    #[arg(short, long, value_name = "PATTERN")]
+    pub metrics: Vec<String>,
+    /// Which value of each metric to compare
+    #[arg(long, value_enum, default_value_t = Agg::Last)]
+    pub agg: Agg,
+    /// Show every config key, not only those that differ
+    #[arg(short, long)]
+    pub all: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct HistoryArgs {
+    /// Run to read [default: latest]
+    pub run: Option<String>,
+    /// Only these metrics (names, words or globs)
+    #[arg(short, long, value_name = "PATTERN")]
+    pub metrics: Vec<String>,
+    /// Show the last N records
+    #[arg(short = 'n', long, default_value_t = 20, value_name = "N")]
+    pub lines: usize,
+    /// Show every record
+    #[arg(short, long)]
+    pub all: bool,
+    /// Keep printing as the run logs more, until it ends
+    #[arg(short, long)]
+    pub follow: bool,
+    /// Print a CSV table: one row per step, one column per metric
+    #[arg(long, conflicts_with_all = ["json", "follow"])]
+    pub csv: bool,
+    /// Print one JSON object per record
+    #[arg(long)]
+    pub json: bool,
+    /// Read CPU, memory and GPU samples instead of logged metrics
+    #[arg(long)]
+    pub system: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct EventsArgs {
+    /// Run to read [default: latest]
+    pub run: Option<String>,
+    /// Show the last N events
+    #[arg(short = 'n', long, default_value_t = 50, value_name = "N")]
+    pub lines: usize,
+    /// Show every event
+    #[arg(short, long)]
+    pub all: bool,
+    /// Only events at least this severe: debug, info, warn, error
+    #[arg(short, long, value_name = "LEVEL")]
+    pub level: Option<String>,
+    /// Keep printing as events arrive, until the run ends
+    #[arg(short, long)]
+    pub follow: bool,
+    /// Print one JSON object per event
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct WeightsArgs {
+    /// Run to read [default: latest]
+    pub run: Option<String>,
+    /// Only tensors matching these names, words or globs
+    #[arg(short, long, value_name = "PATTERN")]
+    pub metrics: Vec<String>,
+    /// Only this kind, such as weight or grad
+    #[arg(short, long)]
+    pub kind: Option<String>,
+    /// Show the state at this step instead of the latest
+    #[arg(long, value_name = "STEP")]
+    pub step: Option<u64>,
+    /// Show every recorded step of the selected tensors
+    #[arg(long)]
+    pub history: bool,
+    /// Print one JSON object per row
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ArtifactsArgs {
+    /// Run to read [default: latest]
+    pub run: Option<String>,
+    /// Print one JSON object per version
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct GetArgs {
+    /// Artifact to fetch: NAME, NAME:v3, NAME:latest or NAME:ALIAS
+    pub artifact: String,
+    /// Run the artifact belongs to [default: latest]
+    #[arg(short, long)]
+    pub run: Option<String>,
+    /// Where to put it: a directory, or a file name for a single-file artifact
+    #[arg(short, long, value_name = "PATH", default_value = ".")]
+    pub output: PathBuf,
+    /// Replace files that already exist
+    #[arg(short, long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct UiArgs {
+    #[command(flatten)]
+    pub filter: RunFilter,
+    /// How often to look for new data, in milliseconds
+    #[arg(long, default_value_t = 1000, value_name = "MS")]
+    pub interval: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct TagArgs {
+    pub run: String,
+    /// Tags to add (or to remove with --remove)
+    #[arg(required = true)]
+    pub tags: Vec<String>,
+    /// Remove the tags instead of adding them
+    #[arg(short, long)]
+    pub remove: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NoteArgs {
+    pub run: String,
+    /// The new notes; an empty string clears them
+    pub text: String,
+}
+
+#[derive(Args, Debug)]
+pub struct RenameArgs {
+    pub run: String,
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+pub struct RmArgs {
+    /// Runs to delete
+    #[arg(required = true)]
+    pub runs: Vec<String>,
+    /// Do not ask for confirmation
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Also delete runs that are still running
+    #[arg(short, long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct GcArgs {
+    /// Leave objects younger than this many seconds alone
+    #[arg(long, default_value_t = 60, value_name = "SECONDS")]
+    pub grace: u64,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct PathArgs {
+    /// Print this run's directory instead of the store's
+    pub run: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionsArgs {
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn typical_invocations_parse() {
+        for args in [
+            vec!["ounce", "ls"],
+            vec![
+                "ounce", "list", "-p", "mnist", "-s", "running", "-n", "5", "--sort", "loss", "-r",
+            ],
+            vec!["ounce", "show"],
+            vec!["ounce", "show", "latest", "--json"],
+            vec![
+                "ounce", "plot", "@0", "@1", "-m", "loss", "-m", "val/*", "--smooth", "0.9",
+                "--log", "-x", "time",
+            ],
+            vec!["ounce", "compare", "a", "b", "--agg", "min"],
+            vec!["ounce", "tail", "-f", "-m", "loss"],
+            vec!["ounce", "history", "--csv", "--all"],
+            vec!["ounce", "events", "--level", "warn"],
+            vec!["ounce", "weights", "--history", "-m", "fc1.weight"],
+            vec!["ounce", "artifacts"],
+            vec![
+                "ounce",
+                "get",
+                "model:best",
+                "-r",
+                "latest",
+                "-o",
+                "out",
+                "--force",
+            ],
+            vec!["ounce", "watch"],
+            vec!["ounce", "ui", "--interval", "250"],
+            vec!["ounce", "tag", "latest", "a", "b"],
+            vec!["ounce", "tag", "latest", "a", "--remove"],
+            vec!["ounce", "note", "latest", "some text"],
+            vec!["ounce", "rename", "latest", "new-name"],
+            vec!["ounce", "rm", "a", "b", "-y"],
+            vec!["ounce", "gc", "--grace", "0"],
+            vec!["ounce", "path"],
+            vec!["ounce", "--dir", "/tmp/x", "--color", "never", "ls"],
+            vec!["ounce", "ls", "--dir", "/tmp/x"],
+            vec!["ounce", "completions", "zsh"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn mistakes_are_rejected() {
+        for args in [
+            vec!["ounce"],
+            vec!["ounce", "frobnicate"],
+            vec!["ounce", "tag", "latest"],
+            vec!["ounce", "rm"],
+            vec!["ounce", "history", "--csv", "--follow"],
+            vec!["ounce", "ls", "--agg", "median"],
+            vec!["ounce", "plot", "--smooth", "lots"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "{args:?} should not parse"
+            );
+        }
+    }
+}

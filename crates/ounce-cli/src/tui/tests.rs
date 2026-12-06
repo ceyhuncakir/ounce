@@ -1,0 +1,632 @@
+//! The dashboard, driven without a terminal: real runs on disk, keys fed to
+//! the app, frames rendered into a buffer and read back as text.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ounce::{ArtifactOptions, Level, Run, Status, Store};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+
+use super::app::{App, Focus, Tab};
+use super::view::render_to_text;
+use crate::cli::RunFilter;
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Fixture {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ounce-tui-{name}-{}-{nanos:x}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Fixture { dir }
+    }
+
+    fn store(&self) -> Store {
+        Store::create(self.dir.join("store")).unwrap()
+    }
+
+    fn start(&self, name: &str) -> Run {
+        ounce::init("proj")
+            .store(self.dir.join("store"))
+            .name(name)
+            .capture_git(false)
+            .system_interval(None)
+            .flush_interval(Duration::from_millis(5))
+            .config(json!({"lr": 0.001, "model": {"depth": 3}}))
+            .start()
+            .unwrap()
+    }
+
+    /// Three finished runs, oldest first: alpha (everything), beta (other
+    /// metrics), gamma (failed with a NaN).
+    fn populate(&self) {
+        let alpha = self.start("alpha");
+        for step in 0..60u64 {
+            let x = step as f64;
+            alpha.log([("loss", 2.0 / (x + 1.0)), ("acc", x / 60.0)]);
+        }
+        alpha.event(Level::Info, "epoch one finished");
+        alpha.event_with(Level::Warn, "learning rate reduced", json!({"lr": 0.0001}));
+        for (step, scale) in [(0u64, 0.1f32), (30, 0.2), (59, 0.4)] {
+            let weights: Vec<f32> = (0..500).map(|i| ((i % 21) as f32 - 10.0) * scale).collect();
+            alpha.log_tensor_stats(
+                "encoder.weight",
+                "weight",
+                vec![20, 25],
+                ounce::TensorStats::from_f32(&weights, 32),
+                Some(step),
+            );
+        }
+        alpha.log_tensor("encoder.bias", "weight", &[0.0, 0.5, f32::NAN]);
+        let file = self.dir.join("model.bin");
+        fs::write(&file, b"weights").unwrap();
+        alpha
+            .log_artifact(&file, ArtifactOptions::named("checkpoint").alias("best"))
+            .unwrap();
+        alpha.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+
+        let beta = self.start("beta");
+        for step in 0..40u64 {
+            beta.log([
+                ("loss", 3.0 / (step as f64 + 1.0)),
+                ("grad_norm", 1.0 + step as f64),
+            ]);
+        }
+        beta.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+
+        let gamma = self.start("gamma");
+        gamma.log([("loss", 1.0)]);
+        gamma.log([("loss", f64::NAN)]);
+        gamma.fail("diverged").unwrap();
+    }
+
+    fn app(&self) -> App {
+        App::new(self.store(), RunFilter::default()).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    // What the event loop does after every key.
+    app.refresh_data();
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn screen(app: &mut App) -> String {
+    render_to_text(app, 140, 40)
+}
+
+fn has_braille(text: &str) -> bool {
+    text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+}
+
+#[test]
+fn the_first_screen_lists_runs_and_charts_the_newest() {
+    let fixture = Fixture::new("first");
+    fixture.populate();
+    let mut app = fixture.app();
+    let text = screen(&mut app);
+
+    assert!(text.contains("Runs (3)"), "{text}");
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(text.contains(name), "missing {name}:\n{text}");
+    }
+    // Newest first, and the cursor starts on it.
+    assert_eq!(app.current().unwrap().meta.name, "gamma");
+    let order: Vec<usize> = ["gamma", "beta", "alpha"]
+        .iter()
+        .map(|n| text.find(n).unwrap())
+        .collect();
+    assert!(order[0] < order[1] && order[1] < order[2], "{text}");
+    assert!(text.contains("1 Charts") && text.contains("6 Artifacts"));
+    // gamma's only metric, with its NaN shown as the latest value.
+    assert!(text.contains(" loss ") && text.contains("nan"), "{text}");
+    assert!(text.contains("gamma failed"), "{text}");
+    assert!(text.contains("q quit"));
+    assert!(text.contains("3 runs"));
+    assert!(text.lines().count() == 40);
+}
+
+#[test]
+fn moving_and_pinning_puts_several_runs_on_one_chart() {
+    let fixture = Fixture::new("pin");
+    fixture.populate();
+    let mut app = fixture.app();
+
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.current().unwrap().meta.name, "beta");
+    let text = screen(&mut app);
+    assert!(text.contains("grad_norm") && has_braille(&text), "{text}");
+    assert!(text.contains("2 metrics"), "{text}");
+
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.pinned.len(), 1);
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+    let shown: Vec<&str> = app
+        .shown()
+        .iter()
+        .map(|(_, r)| r.meta.name.as_str())
+        .collect();
+    assert_eq!(shown, ["beta", "alpha"]);
+    let text = screen(&mut app);
+    // The union of both runs' metrics, and both latest loss values.
+    for metric in ["acc", "grad_norm", "loss"] {
+        assert!(
+            text.contains(&format!(" {metric} ")),
+            "missing {metric}:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("0.075 0.03333"),
+        "both runs' last loss in the title:\n{text}"
+    );
+
+    // Unpin by pressing space on it again; `c` clears everything.
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Char(' '));
+    assert!(app.pinned.is_empty());
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('c'));
+    assert!(app.pinned.is_empty());
+
+    // The cursor cannot leave the list.
+    for _ in 0..10 {
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.current().unwrap().meta.name, "gamma");
+    press(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+}
+
+#[test]
+fn every_tab_shows_what_the_run_recorded() {
+    let fixture = Fixture::new("tabs");
+    fixture.populate();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.tab, Tab::Overview);
+    let text = screen(&mut app);
+    for needle in [
+        "alpha",
+        "finished",
+        "project  proj",
+        "config",
+        "model.depth",
+        "metrics",
+        "TREND",
+        "60",
+    ] {
+        assert!(text.contains(needle), "overview lacks {needle:?}:\n{text}");
+    }
+
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Events);
+    let text = screen(&mut app);
+    assert!(text.contains("epoch one finished"), "{text}");
+    assert!(
+        text.contains("warn") && text.contains("lr=0.0001"),
+        "{text}"
+    );
+
+    press(&mut app, KeyCode::Char('4'));
+    assert!(screen(&mut app).contains("no system samples yet"));
+
+    press(&mut app, KeyCode::Char('5'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("encoder.weight") && text.contains("20×25"),
+        "{text}"
+    );
+    assert!(text.contains("distribution over 3 snapshots"), "{text}");
+    assert!(
+        text.contains("1 nan"),
+        "the bias tensor's NaN is called out:\n{text}"
+    );
+    assert!(
+        text.contains('█') || text.contains('▓'),
+        "heatmap drawn:\n{text}"
+    );
+    // Select the second tensor: one snapshot, so no history to speak of.
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.focus, Focus::Main);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.tensor, 1);
+    assert!(screen(&mut app).contains("distribution over 1 snapshot"));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.tensor, 1, "the selection stops at the last tensor");
+
+    press(&mut app, KeyCode::Char('6'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("checkpoint") && text.contains("v0") && text.contains("best"),
+        "{text}"
+    );
+
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.tab, Tab::Weights);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.tab, Tab::Charts, "tab wraps around");
+
+    // A run with nothing of a kind says so, and says how to get it.
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.focus, Focus::Runs);
+    press(&mut app, KeyCode::Home);
+    for (key, message) in [
+        ('3', "no events"),
+        ('5', "no weight statistics"),
+        ('6', "no artifacts"),
+    ] {
+        press(&mut app, KeyCode::Char(key));
+        assert!(screen(&mut app).contains(message), "{message}");
+    }
+}
+
+#[test]
+fn chart_controls_zoom_smooth_scale_and_filter() {
+    let fixture = Fixture::new("charts");
+    fixture.populate();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.focus, Focus::Main);
+    let text = screen(&mut app);
+    assert!(text.contains(" acc ") && text.contains(" loss "));
+    assert_eq!(app.panel, 0);
+
+    // Move to the second chart and zoom it.
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.panel, 1);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.panel, 1, "there are only two charts");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.zoom);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("2 of 2") && text.contains("60 points"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(" acc "),
+        "only the zoomed chart is drawn:\n{text}"
+    );
+    assert!(
+        text.contains("min 0.03333") && text.contains("max 2"),
+        "{text}"
+    );
+    // Left and right walk through the metrics while zoomed.
+    press(&mut app, KeyCode::Left);
+    assert!(app.zoom && app.panel == 0);
+    assert!(screen(&mut app).contains("1 of 2"));
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.zoom);
+
+    // Options show up in the status line.
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Char('x'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("smooth 0.6") && text.contains("log scale") && text.contains("against time"),
+        "{text}"
+    );
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Char('s'));
+    }
+    assert_eq!(app.smoothing(), 0.0, "smoothing cycles back to off");
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Char('x'));
+
+    // Filter metrics by typing.
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "ac");
+    let text = screen(&mut app);
+    assert!(text.contains("filter metrics: ac"), "{text}");
+    assert!(text.contains(" acc ") && !text.contains(" loss "), "{text}");
+    // Keys typed into the filter are text, not commands.
+    type_text(&mut app, "q");
+    assert!(!app.quit);
+    assert!(screen(&mut app).contains("nothing matches /acq"));
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.metric_filter, "ac");
+    assert!(app.input.is_none());
+    // Escape peels back one layer at a time: filter, then focus.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.metric_filter.is_empty());
+    assert_eq!(app.focus, Focus::Main);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.focus, Focus::Runs);
+
+    // Leaving the leftmost chart to the left returns to the run list.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.focus, Focus::Runs);
+}
+
+#[test]
+fn runs_can_be_filtered_by_name_status_and_tag() {
+    let fixture = Fixture::new("filter");
+    fixture.populate();
+    let tagged = fixture.start("delta");
+    tagged.set_tags(vec!["sweep".into()]);
+    tagged.finish().unwrap();
+    let mut app = fixture.app();
+    assert_eq!(app.runs().len(), 4);
+
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "failed");
+    let names: Vec<&str> = app.runs().map(|r| r.meta.name.as_str()).collect();
+    assert_eq!(names, ["gamma"]);
+    assert!(screen(&mut app).contains("Runs (1 of 4) /failed"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.runs().len(), 4);
+
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "SWEEP");
+    press(&mut app, KeyCode::Enter);
+    let names: Vec<&str> = app.runs().map(|r| r.meta.name.as_str()).collect();
+    assert_eq!(names, ["delta"], "tags match, ignoring case");
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "x");
+    assert_eq!(app.runs().len(), 0);
+    assert!(screen(&mut app).contains("no run matches the filter"));
+    assert!(app.current().is_none());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.runs().len(), 4);
+
+    // Command-line filters narrow the list before the dashboard sees it.
+    let failed = App::new(
+        fixture.store(),
+        RunFilter {
+            status: Some("failed".into()),
+            ..RunFilter::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(failed.total_runs(), 1);
+    assert!(
+        App::new(
+            fixture.store(),
+            RunFilter {
+                status: Some("bogus".into()),
+                ..RunFilter::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_running_run_updates_live_and_the_cursor_follows_new_runs() {
+    let fixture = Fixture::new("live");
+    let run = fixture.start("live-one");
+    for i in 0..10 {
+        run.log([("loss", 10.0 - i as f64)]);
+    }
+    run.flush().unwrap();
+
+    let mut app = fixture.app();
+    assert_eq!(app.current().unwrap().status(), Status::Running);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("1 running") && text.contains("● live"),
+        "{text}"
+    );
+    assert!(text.contains(" loss ") && text.contains(" 1"), "{text}");
+    assert!(!app.refresh_data(), "nothing new yet");
+
+    // More data arrives while the dashboard is open.
+    run.log([("loss", 0.5), ("extra", 42.0)]);
+    run.flush().unwrap();
+    assert!(app.refresh_data());
+    let text = screen(&mut app);
+    assert!(text.contains(" extra ") && text.contains("0.5"), "{text}");
+
+    // A new run starts: the cursor, resting on the newest, moves to it.
+    std::thread::sleep(Duration::from_millis(5));
+    let second = fixture.start("live-two");
+    second.log([("loss", 7.0)]);
+    second.flush().unwrap();
+    app.refresh_runs().unwrap();
+    app.refresh_data();
+    assert_eq!(app.current().unwrap().meta.name, "live-two");
+    assert!(screen(&mut app).contains("2 running"));
+
+    // Once the user has moved down, the cursor stays with the run it is on.
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.current().unwrap().meta.name, "live-one");
+    std::thread::sleep(Duration::from_millis(5));
+    let third = fixture.start("live-three");
+    app.refresh_runs().unwrap();
+    assert_eq!(app.current().unwrap().meta.name, "live-one");
+    assert_eq!(app.cursor, 2);
+
+    // Finishing shows up at the next refresh.
+    run.finish().unwrap();
+    second.finish().unwrap();
+    third.finish().unwrap();
+    app.refresh_runs().unwrap();
+    assert_eq!(app.current().unwrap().status(), Status::Finished);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("○ idle") && !text.contains("running"),
+        "{text}"
+    );
+
+    // A deleted run disappears, pinned or not, without upsetting anything.
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.pinned.len(), 1);
+    fixture.store().remove(run.id()).unwrap();
+    app.refresh_runs().unwrap();
+    app.refresh_data();
+    assert!(app.pinned.is_empty());
+    assert_eq!(app.runs().len(), 2);
+    screen(&mut app);
+}
+
+#[test]
+fn an_empty_store_explains_how_to_start() {
+    let fixture = Fixture::new("empty");
+    let mut app = fixture.app();
+    let text = screen(&mut app);
+    assert!(
+        text.contains("Runs (0)") && text.contains("no runs yet"),
+        "{text}"
+    );
+    assert!(text.contains("ounce.init"), "{text}");
+    assert!(text.contains("select a run"));
+    // Keys do nothing harmful when there is nothing to act on.
+    for code in [
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Right,
+        KeyCode::Enter,
+        KeyCode::Char('5'),
+        KeyCode::Down,
+        KeyCode::Char('/'),
+        KeyCode::Char('a'),
+        KeyCode::Esc,
+        KeyCode::Char('z'),
+    ] {
+        press(&mut app, code);
+        screen(&mut app);
+    }
+    assert!(!app.quit);
+}
+
+#[test]
+fn help_quit_and_small_windows() {
+    let fixture = Fixture::new("misc");
+    fixture.populate();
+    let mut app = fixture.app();
+
+    press(&mut app, KeyCode::Char('?'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("Keys") && text.contains("pin a run"),
+        "{text}"
+    );
+    // Any key closes help, and is not also acted on.
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!app.help && !app.quit);
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.quit);
+
+    let mut app = fixture.app();
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(app.quit, "ctrl-c quits from anywhere");
+
+    // Too small to be useful: say so instead of drawing garbage.
+    let mut app = fixture.app();
+    assert!(render_to_text(&mut app, 30, 8).contains("larger window"));
+
+    // Narrow: one pane at a time, following the focus.
+    let narrow = render_to_text(&mut app, 60, 20);
+    assert!(
+        narrow.contains("Runs (3)") && !narrow.contains("Charts"),
+        "{narrow}"
+    );
+    press(&mut app, KeyCode::Right);
+    let narrow = render_to_text(&mut app, 60, 20);
+    assert!(
+        !narrow.contains("Runs (3)") && narrow.contains("1 Charts"),
+        "{narrow}"
+    );
+    assert!(has_braille(&narrow));
+}
+
+#[test]
+fn no_size_or_state_makes_drawing_panic() {
+    let fixture = Fixture::new("sizes");
+    fixture.populate();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Up);
+    let sizes: Vec<(u16, u16)> = (10..=58)
+        .step_by(6)
+        .flat_map(|h| (20..=230).step_by(15).map(move |w| (w, h)))
+        .chain([
+            (1, 1),
+            (0, 0),
+            (500, 3),
+            (3, 300),
+            (41, 11),
+            (80, 10),
+            (110, 10),
+        ])
+        .collect();
+    for tab in ['1', '2', '3', '4', '5', '6'] {
+        press(&mut app, KeyCode::Char(tab));
+        for focus_main in [false, true] {
+            press(
+                &mut app,
+                if focus_main {
+                    KeyCode::Right
+                } else {
+                    KeyCode::Esc
+                },
+            );
+            for zoom in [false, true] {
+                if zoom {
+                    press(&mut app, KeyCode::Enter);
+                }
+                for &(width, height) in &sizes {
+                    let text = render_to_text(&mut app, width, height);
+                    assert_eq!(text.lines().count(), height as usize);
+                }
+                if zoom {
+                    press(&mut app, KeyCode::Esc);
+                }
+            }
+        }
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+    }
+    // Scrolling far past either end of every text view stays in bounds.
+    for tab in ['2', '3', '6'] {
+        press(&mut app, KeyCode::Char(tab));
+        press(&mut app, KeyCode::Right);
+        for code in [
+            KeyCode::PageDown,
+            KeyCode::PageDown,
+            KeyCode::End,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::Home,
+            KeyCode::Up,
+        ] {
+            press(&mut app, code);
+            render_to_text(&mut app, 100, 12);
+        }
+        press(&mut app, KeyCode::Left);
+    }
+}
