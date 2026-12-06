@@ -314,7 +314,10 @@ run.flush()
 pid = os.fork()
 if pid == 0:
     # The child has a copy of the run but must not write to it or end it.
-    run.log({"loss": 999})
+    # It has no writer thread either: without care, logging more than the
+    # queue holds would block the child forever.
+    for i in range(20000):
+        run.log({"loss": 999})
     run.event("from the child")
     assert ounce.run is None
     try:

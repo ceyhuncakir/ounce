@@ -836,3 +836,64 @@ fn system_load_is_sampled_in_the_background() {
     // System samples never count as training metrics.
     assert_eq!(only_run(&store).summary.metrics.len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_holds_an_inert_copy() {
+    let scratch = Scratch::new("fork");
+    let run = scratch
+        .init("p")
+        .flush_interval(Duration::from_millis(10))
+        .start()
+        .unwrap();
+    run.log([("x", 1.0)]);
+    run.flush().unwrap();
+
+    // SAFETY: the child touches only the run handle, which must be inert
+    // there, and leaves through `_exit` without unwinding or exit handlers.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        let inert = !run.is_active();
+        // Far more than the queue holds: a live handle with no writer
+        // thread behind it would block here forever.
+        for _ in 0..20_000 {
+            run.log([("x", 999.0)]);
+        }
+        run.event(Level::Error, "from the child");
+        let harmless = run.finish().is_ok() && run.flush().is_ok();
+        unsafe { libc::_exit(if inert && harmless { 0 } else { 1 }) };
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut status = 0;
+    loop {
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == pid {
+            break;
+        }
+        assert_eq!(waited, 0, "waitpid failed");
+        if std::time::Instant::now() > deadline {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("the forked child hung");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(libc::WIFEXITED(status), "child was killed: {status}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "child saw a live handle");
+
+    // The parent's run is exactly as it was, and still usable.
+    assert!(run.is_active());
+    let info = only_run(run.store());
+    assert_eq!(
+        info.status(),
+        Status::Running,
+        "the child's finish() did nothing"
+    );
+    run.log([("x", 2.0)]);
+    run.finish().unwrap();
+    let info = only_run(run.store());
+    assert_eq!(info.status(), Status::Finished);
+    assert_eq!(info.scalars().unwrap().series["x"].values, [1.0, 2.0]);
+    assert!(info.events().unwrap().is_empty());
+}

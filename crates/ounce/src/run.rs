@@ -58,6 +58,43 @@ pub(crate) enum Msg {
     },
 }
 
+/// Telling a process apart from the children it forks.
+///
+/// A forked child inherits every handle but none of the threads, so a run's
+/// writer does not exist there. Each handle remembers the fork generation it
+/// was created in; in a child the generation has moved on and the handle
+/// goes quiet, instead of filling a queue nobody will ever drain.
+#[cfg(unix)]
+mod fork {
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static GENERATION: AtomicU32 = AtomicU32::new(0);
+    static REGISTER: Once = Once::new();
+
+    extern "C" fn in_child() {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn generation() -> u32 {
+        REGISTER.call_once(|| {
+            // SAFETY: the handler only bumps an atomic, which is allowed in
+            // the restricted context right after a fork.
+            unsafe {
+                libc::pthread_atfork(None, None, Some(in_child));
+            }
+        });
+        GENERATION.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(unix))]
+mod fork {
+    pub(super) fn generation() -> u32 {
+        0
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere must not stop a run from being closed properly.
     mutex
@@ -415,6 +452,7 @@ impl Init {
                 closed: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
                 owner_pid: std::process::id(),
+                generation: fork::generation(),
                 error,
                 worker: Mutex::new(Some(worker)),
                 sampler: Mutex::new(sampler),
@@ -506,6 +544,8 @@ struct Shared {
     closed: AtomicBool,
     detached: AtomicBool,
     owner_pid: u32,
+    /// The fork generation this handle was created in.
+    generation: u32,
     error: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     sampler: Mutex<Option<Sampler>>,
@@ -526,8 +566,13 @@ impl std::fmt::Debug for Run {
 }
 
 impl Shared {
+    /// Whether this handle is in the process that owns the run.
+    fn owned(&self) -> bool {
+        !self.detached.load(Ordering::Relaxed) && fork::generation() == self.generation
+    }
+
     fn active(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed) && !self.detached.load(Ordering::Relaxed)
+        !self.closed.load(Ordering::Relaxed) && self.owned()
     }
 
     fn send(&self, msg: Msg) {
@@ -552,7 +597,7 @@ impl Shared {
     fn finish(&self, status: Status, error: Option<String>) -> Result<()> {
         // A forked child holds a copy of this handle but not the writer
         // thread: the run belongs to the parent, so the child leaves it be.
-        if self.detached.load(Ordering::Relaxed) || self.owner_pid != std::process::id() {
+        if !self.owned() || self.owner_pid != std::process::id() {
             return Ok(());
         }
         if self.closed.swap(true, Ordering::SeqCst) {
@@ -849,8 +894,11 @@ impl Run {
         self.shared.finish(status, error)
     }
 
-    /// Make this handle inert without ending the run. Meant for the child
-    /// side of a `fork`, where the writer thread does not exist.
+    /// Make this handle inert without ending the run.
+    ///
+    /// The child side of a `fork` is detected and handled automatically;
+    /// this is for the cases that are not a plain fork, and for bindings
+    /// that want to be explicit.
     pub fn detach(&self) {
         self.shared.detached.store(true, Ordering::SeqCst);
     }
