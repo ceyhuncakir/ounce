@@ -20,7 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # An Intel Mac: GitHub's Apple silicon runners were dropping jobs
+        # after 15 minutes in their queue when this was written, which
+        # fails a run that has nothing wrong with it. The release workflow
+        # does try the Mac wheel on Apple silicon.
+        os: [ubuntu-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v7
       # rust-toolchain.toml selects the compiler and its components.
