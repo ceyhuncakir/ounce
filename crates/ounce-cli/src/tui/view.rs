@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 
 use super::app::{App, Focus, Grid, Input, Tab};
 use crate::chart::{self, Chart, XAxis, bars, heatmap, sparkline};
+use crate::commands::plot::{SettingAxis, XKind, setting};
 use crate::fmt;
 use crate::glyphs::Glyphs;
 use crate::series;
@@ -472,8 +473,19 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
     if app.log_y {
         note("log scale".into(), on);
     }
-    if system || app.x_time {
-        note("against time".into(), if system { DIM } else { on });
+    match (&app.x, system) {
+        (_, true) => note("against time".into(), DIM),
+        (XKind::Time, _) => note("against time".into(), on),
+        (XKind::Metric(other), _) => note(format!("against {other}"), on),
+        (XKind::Config(key), _) => note(format!("each run's last value against {key}"), on),
+        (XKind::Step, _) => {}
+    }
+    if let Some((from, to)) = app.window {
+        let x = if system { &XKind::Time } else { &app.x };
+        note(
+            format!("from {} to {}", place(x, from, false), place(x, to, false)),
+            on,
+        );
     }
     if !app.metric_filter.is_empty() || app.input == Some(Input::Metrics) {
         note(format!("/{}", app.metric_filter), on);
@@ -494,12 +506,15 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
     );
     buf.set_line(info.x, info.y, &Line::from(notes), info.width);
 
-    let app = &*app;
     let focused = app.focus == Focus::Main;
     if app.zoom {
-        draw_panel(buf, body, app, &names[first], focused, true);
+        // The cursor and the zoom keys need to know how far the chart's
+        // data reaches and how many columns it is drawn on.
+        app.span = draw_panel(buf, body, app, &names[first], focused, true);
+        app.plot_cols = body.width.saturating_sub(8).max(2);
         return;
     }
+    let app = &*app;
     let row_areas = Layout::vertical(vec![Constraint::Ratio(1, rows as u32); rows]).split(body);
     for (i, name) in names[first..last].iter().enumerate() {
         let col_areas = Layout::horizontal(vec![Constraint::Ratio(1, cols as u32); cols])
@@ -510,25 +525,30 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
     }
 }
 
-fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: bool, zoomed: bool) {
-    if area.height < 3 || area.width < 12 {
-        return;
+/// A place on the horizontal axis, in words: `step 1,200`, `2m 03s`,
+/// `epoch 3`. With `named`, it says what it is a place on.
+fn place(x: &XKind, at: f64, named: bool) -> String {
+    match x {
+        XKind::Step => {
+            let step = fmt::count(at.round().max(0.0) as u64);
+            if named { format!("step {step}") } else { step }
+        }
+        XKind::Time => fmt::duration(at.max(0.0)),
+        XKind::Metric(name) | XKind::Config(name) => {
+            if named {
+                format!("{name} {}", fmt::num(at))
+            } else {
+                fmt::num(at)
+            }
+        }
     }
-    let system = app.tab == Tab::System;
-    let axis = if system || app.x_time {
-        XAxis::Time
-    } else {
-        XAxis::Step
-    };
-    let weight = app.smoothing();
-    let glyphs = app.look.glyphs();
+}
 
-    let mut lines: Vec<chart::Line> = Vec::new();
-    let mut legend: Vec<Line<'static>> = Vec::new();
-    let mut title = vec![Span::styled(
+fn panel_title(name: &str, width: u16, selected: bool, glyphs: &Glyphs) -> Span<'static> {
+    Span::styled(
         format!(
             " {} ",
-            glyphs.truncate(name, (area.width as usize).saturating_sub(12).max(8))
+            glyphs.truncate(name, (width as usize).saturating_sub(12).max(8))
         ),
         if selected {
             Style::new()
@@ -538,7 +558,46 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         } else {
             BOLD
         },
-    )];
+    )
+}
+
+/// Draw one chart. Returns how far its data reaches along the horizontal
+/// axis, whatever stretch of that is being shown.
+fn draw_panel(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    name: &str,
+    selected: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    if area.height < 3 || area.width < 12 {
+        return None;
+    }
+    let system = app.tab == Tab::System;
+    let x = if system { XKind::Time } else { app.x.clone() };
+    if let XKind::Config(key) = &x {
+        return draw_setting_panel(buf, area, app, name, key, selected, zoomed);
+    }
+    let axis = match x {
+        XKind::Time => XAxis::Time,
+        XKind::Metric(_) => XAxis::Value,
+        _ => XAxis::Step,
+    };
+    let weight = app.smoothing();
+    let glyphs = app.look.glyphs();
+
+    /// One run's curve on this chart.
+    struct Shown {
+        color: Color,
+        run: String,
+        raw: Vec<(f64, f64)>,
+        smooth: Vec<(f64, f64)>,
+        last: f64,
+        /// Values that are not numbers.
+        bad: usize,
+    }
+    let mut shown: Vec<Shown> = Vec::new();
     for (color_index, run) in app.shown() {
         let Some(data) = app.data(&run.meta.id) else {
             continue;
@@ -547,54 +606,124 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         let Some(series) = scalars.get(name) else {
             continue;
         };
-        let color = chart::color(color_index);
+        // Smoothing follows the order things were logged in, so it comes
+        // before the points are moved along another axis.
         let raw = series::points(series, axis, run.meta.created);
+        let mut smooth = raw.clone();
         if weight > 0.0 {
-            let mut smoothed = raw.clone();
-            series::smooth(&mut smoothed, weight);
-            lines.push(chart::Line::new(color, raw).faint());
-            lines.push(chart::Line::new(color, smoothed));
-        } else {
-            lines.push(chart::Line::new(color, raw));
+            series::smooth(&mut smooth, weight);
         }
-        let Some(last) = series.last() else { continue };
-        let value_style = if last.is_finite() {
-            Style::new().fg(color)
+        let (raw, smooth) = match &x {
+            XKind::Metric(other) => match scalars.get(other) {
+                Some(other) => (
+                    series::against(&raw, other),
+                    series::against(&smooth, other),
+                ),
+                None => continue,
+            },
+            _ => (raw, smooth),
+        };
+        shown.push(Shown {
+            color: chart::color(color_index),
+            run: run.meta.name.clone(),
+            raw,
+            smooth,
+            last: series.last().unwrap_or(f64::NAN),
+            bad: series.values.iter().filter(|v| !v.is_finite()).count(),
+        });
+    }
+    // Joined into a line only where that makes a curve.
+    let joined = shown.iter().all(|s| series::is_ordered(&s.raw));
+    let extent = shown
+        .iter()
+        .flat_map(|s| s.raw.iter().map(|p| p.0))
+        .filter(|x| x.is_finite())
+        .fold(None, |extent: Option<(f64, f64)>, x| match extent {
+            Some((lo, hi)) => Some((lo.min(x), hi.max(x))),
+            None => Some((x, x)),
+        });
+    let cut = |points: &[(f64, f64)]| -> Vec<(f64, f64)> {
+        match app.window {
+            Some((from, to)) if joined => series::window(points, from, to),
+            Some((from, to)) => points
+                .iter()
+                .copied()
+                .filter(|p| (from..=to).contains(&p.0))
+                .collect(),
+            None => points.to_vec(),
+        }
+    };
+
+    let mut title = vec![panel_title(name, area.width, selected, glyphs)];
+    let mut lines: Vec<chart::Line> = Vec::new();
+    let mut legend: Vec<Line<'static>> = Vec::new();
+    let cursor = app.pointer.filter(|_| zoomed && joined);
+    for one in &shown {
+        let (raw, smooth) = (cut(&one.raw), cut(&one.smooth));
+        if !joined {
+            lines.push(chart::Line::new(one.color, smooth.clone()).scattered());
+        } else {
+            if weight > 0.0 {
+                lines.push(chart::Line::new(one.color, raw.clone()).faint());
+            }
+            lines.push(chart::Line::new(one.color, smooth.clone()));
+        }
+        let value_style = if one.last.is_finite() {
+            Style::new().fg(one.color)
         } else {
             Style::new().fg(Color::Red)
         };
-        title.push(Span::styled(format!(" {}", fmt::num(last)), value_style));
-        if zoomed {
-            let finite = series.values.iter().copied().filter(|v| v.is_finite());
-            let (min, max) = finite.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v), hi.max(v))
-            });
-            let swatch = glyphs.swatch.to_string().repeat(3);
-            let mut spans = vec![
-                Span::styled(format!(" {swatch} "), Style::new().fg(color)),
-                Span::raw(format!("{}  ", glyphs.truncate(&run.meta.name, 28))),
-                Span::styled(format!("last {}", fmt::num(last)), value_style),
-            ];
-            if min <= max {
-                spans.push(Span::raw(format!(
-                    "  min {}  max {}",
-                    fmt::num(min),
-                    fmt::num(max)
-                )));
-            }
-            spans.push(Span::styled(
-                format!("  {} points", fmt::count(series.len() as u64)),
-                DIM,
-            ));
-            let bad = series.values.iter().filter(|v| !v.is_finite()).count();
-            if bad > 0 {
+        title.push(Span::styled(
+            format!(" {}", fmt::num(one.last)),
+            value_style,
+        ));
+        if !zoomed {
+            continue;
+        }
+        let swatch = glyphs.swatch.to_string().repeat(3);
+        let mut spans = vec![
+            Span::styled(format!(" {swatch} "), Style::new().fg(one.color)),
+            Span::raw(format!("{}  ", glyphs.truncate(&one.run, 28))),
+        ];
+        match cursor.and_then(|at| series::nearest(&smooth, at)) {
+            // Under the cursor: the value there, and exactly where "there"
+            // is for this run.
+            Some((at, value)) => {
                 spans.push(Span::styled(
-                    format!("  {bad} nan/inf"),
-                    Style::new().fg(Color::Red),
+                    fmt::num(value),
+                    Style::new().fg(one.color).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(format!("  at {}", place(&x, at, true)), DIM));
+            }
+            None => {
+                spans.push(Span::styled(
+                    format!("last {}", fmt::num(one.last)),
+                    value_style,
+                ));
+                let finite = raw.iter().map(|p| p.1).filter(|v| v.is_finite());
+                let (min, max) = finite.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(v), hi.max(v))
+                });
+                if min <= max {
+                    spans.push(Span::raw(format!(
+                        "  min {}  max {}",
+                        fmt::num(min),
+                        fmt::num(max)
+                    )));
+                }
+                spans.push(Span::styled(
+                    format!("  {} points", fmt::count(raw.len() as u64)),
+                    DIM,
                 ));
             }
-            legend.push(Line::from(spans));
         }
+        if one.bad > 0 {
+            spans.push(Span::styled(
+                format!("  {} nan/inf", one.bad),
+                Style::new().fg(Color::Red),
+            ));
+        }
+        legend.push(Line::from(spans));
     }
     buf.set_line(area.x, area.y, &Line::from(title), area.width);
 
@@ -609,12 +738,131 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         x_axis: axis,
         log_y: app.log_y,
         grid: true,
+        x_range: app.window,
+        cursor,
         ..Chart::new(&lines, app.look)
     }
     .render(chart_area, buf);
     for (i, line) in legend.iter().take(legend_rows as usize).enumerate() {
         buf.set_line(area.x, chart_area.bottom() + i as u16, line, area.width);
     }
+    extent
+}
+
+/// A chart of one point per listed run: the last value of a metric against
+/// one of the runs' settings. The runs on the other charts keep their
+/// colours; the rest are grey.
+fn draw_setting_panel(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    name: &str,
+    key: &str,
+    selected: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    let glyphs = app.look.glyphs();
+    let points: Vec<(&ounce::RunInfo, serde_json::Value, f64)> = app
+        .runs()
+        .filter_map(|run| {
+            let value = setting(run, key)?;
+            let last = run.summary.metrics.get(name)?.last.0;
+            Some((run, value, last))
+        })
+        .collect();
+    let mut title = vec![panel_title(name, area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {} run{}",
+            points.len(),
+            if points.len() == 1 { "" } else { "s" }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    if points.is_empty() {
+        hint(
+            buf,
+            below,
+            &[&format!("no run here has both {key} and {name}")],
+        );
+        return None;
+    }
+    let values: Vec<serde_json::Value> = points.iter().map(|(_, v, _)| v.clone()).collect();
+    let axis = SettingAxis::new(&values);
+    let placed: Vec<(f64, f64, &ounce::RunInfo)> = points
+        .iter()
+        .map(|(run, value, last)| (axis.place(value), *last, *run))
+        .filter(|(x, ..)| x.is_finite())
+        .collect();
+    // A setting that spans orders of magnitude, as learning rates do, is
+    // spread out evenly only on a log axis.
+    let (lo, hi) = placed
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.0), hi.max(p.0))
+        });
+    let log_x = axis.categories.is_empty() && lo > 0.0 && hi / lo >= 100.0;
+
+    let mut lines: Vec<chart::Line> = Vec::new();
+    let others: Vec<(f64, f64)> = placed
+        .iter()
+        .filter(|(_, _, run)| app.color_of(&run.meta.id).is_none())
+        .map(|&(x, y, _)| (x, y))
+        .collect();
+    if !others.is_empty() {
+        lines.push(chart::Line::new(Color::Gray, others).scattered());
+    }
+    // On top, each in its colour: the runs that are on the other charts.
+    for &(x, y, run) in &placed {
+        if let Some(index) = app.color_of(&run.meta.id) {
+            lines.push(chart::Line::new(chart::color(index), vec![(x, y)]).scattered());
+        }
+    }
+
+    let mut legend: Vec<Line<'static>> = Vec::new();
+    if zoomed {
+        let finite = || placed.iter().filter(|p| p.1.is_finite());
+        let (low, high) = (
+            finite().min_by(|a, b| a.1.total_cmp(&b.1)),
+            finite().max_by(|a, b| a.1.total_cmp(&b.1)),
+        );
+        if let (Some(low), Some(high)) = (low, high) {
+            let said = |p: &(f64, f64, &ounce::RunInfo)| {
+                format!(
+                    "{} ({}, {key} {})",
+                    fmt::num(p.1),
+                    glyphs.truncate(&p.2.meta.name, 24),
+                    setting(p.2, key)
+                        .map(|v| fmt::value(&v))
+                        .unwrap_or_default()
+                )
+            };
+            legend.push(Line::from(vec![
+                Span::styled(" lowest ", DIM),
+                Span::raw(said(low)),
+                Span::styled("   highest ", DIM),
+                Span::raw(said(high)),
+            ]));
+        }
+    }
+    let legend_rows = (legend.len() as u16).min(area.height / 3);
+    let chart_area = Rect::new(below.x, below.y, below.width, below.height - legend_rows);
+    Chart {
+        x_axis: XAxis::Value,
+        log_y: app.log_y,
+        log_x,
+        grid: true,
+        x_names: &axis.categories,
+        ..Chart::new(&lines, app.look)
+    }
+    .render(chart_area, buf);
+    for (i, line) in legend.iter().take(legend_rows as usize).enumerate() {
+        buf.set_line(area.x, chart_area.bottom() + i as u16, line, area.width);
+    }
+    // No cursor and no zoom on a chart of points: there is no "along" it.
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,21 +1413,50 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
 fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let glyphs = app.look.glyphs();
     if let Some(input) = app.input {
-        let (label, value) = match input {
-            Input::Runs => ("filter runs", &app.run_filter),
-            Input::Metrics => ("filter metrics", &app.metric_filter),
+        let (label, value, hint) = match input {
+            Input::Runs => ("filter runs", &app.run_filter, "enter keeps it"),
+            Input::Metrics => ("filter metrics", &app.metric_filter, "enter keeps it"),
+            Input::XAxis => (
+                "draw against",
+                &app.x_input,
+                "step, time, a metric, or a config key for a point per run",
+            ),
         };
         let line = Line::from(vec![
             Span::styled(format!(" {label}: "), Style::new().fg(Color::Yellow)),
             Span::raw(value.clone()),
             Span::styled(glyphs.caret, Style::new().fg(Color::Yellow)),
-            Span::styled(format!("   enter keeps it{}esc clears it", glyphs.sep), DIM),
+            Span::styled(
+                format!(
+                    "   {hint}{}esc {}",
+                    glyphs.sep,
+                    if input == Input::XAxis {
+                        "cancels"
+                    } else {
+                        "clears it"
+                    }
+                ),
+                DIM,
+            ),
         ]);
         buf.set_line(area.x, area.y, &line, area.width);
         return;
     }
-    let keys: &[(&str, &str)] = match (app.focus, app.tab) {
-        (Focus::Runs, _) => &[
+    // Something to say once: why the last key did nothing.
+    if let Some(notice) = &app.notice {
+        let text = format!(" {notice}");
+        buf.set_stringn(
+            area.x,
+            area.y,
+            text,
+            area.width as usize,
+            Style::new().fg(Color::Red),
+        );
+        return;
+    }
+    let sideways = format!("{}{}", glyphs.key_left, glyphs.key_right);
+    let keys: Vec<(&str, &str)> = match (app.focus, app.tab) {
+        (Focus::Runs, _) => vec![
             (glyphs.key_up_down, "run"),
             ("space", "pin to compare"),
             (glyphs.key_right, "open"),
@@ -1188,18 +1465,31 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
             ("?", "help"),
             ("q", "quit"),
         ],
-        (Focus::Main, Tab::Charts | Tab::System) => &[
+        // Inside one chart: along it, and in and out of it.
+        (Focus::Main, Tab::Charts | Tab::System) if app.zoom => vec![
+            (sideways.as_str(), "cursor"),
+            ("+ -", "zoom"),
+            ("0", "all of it"),
+            (glyphs.key_up_down, "chart"),
+            ("s", "smooth"),
+            ("y", "log"),
+            ("X", "x axis"),
+            ("esc", "back"),
+            ("?", "help"),
+        ],
+        (Focus::Main, Tab::Charts | Tab::System) => vec![
             (glyphs.key_all_ways, "chart"),
             ("enter", "zoom"),
             ("s", "smooth"),
             ("y", "log"),
             ("x", "time"),
+            ("X", "x axis"),
             ("d", "style"),
             ("/", "filter"),
             ("?", "help"),
             ("q", "quit"),
         ],
-        (Focus::Main, Tab::Weights) => &[
+        (Focus::Main, Tab::Weights) => vec![
             (glyphs.key_up_down, "tensor"),
             ("/", "filter"),
             (glyphs.key_left, "runs"),
@@ -1207,7 +1497,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
             ("?", "help"),
             ("q", "quit"),
         ],
-        (Focus::Main, _) => &[
+        (Focus::Main, _) => vec![
             (glyphs.key_up_down, "scroll"),
             (glyphs.key_left, "runs"),
             ("tab", "view"),
@@ -1217,7 +1507,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     };
     let mut spans = vec![Span::raw(" ")];
     for (key, action) in keys {
-        spans.push(Span::styled(*key, Style::new().fg(Color::Cyan)));
+        spans.push(Span::styled(key.to_owned(), Style::new().fg(Color::Cyan)));
         spans.push(Span::styled(format!(" {action}   "), DIM));
     }
     buf.set_line(area.x, area.y, &Line::from(spans), area.width);
@@ -1265,6 +1555,14 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
         ("s".into(), "smoothing: off, 0.6, 0.9, 0.97, 0.99"),
         ("y".into(), "logarithmic vertical axis"),
         ("x".into(), "plot against time instead of step"),
+        (
+            "X".into(),
+            "plot against a metric, or a config key (a point per run)",
+        ),
+        (
+            format!("{}  + -  0", arrows("← →", "h l")),
+            "in a zoomed chart: cursor, zoom, all",
+        ),
         ("d".into(), "drawing style: blocks, line, braille, ascii"),
         ("/".into(), "filter what the focused pane lists"),
         ("esc".into(), "step back: zoom, filter, pane"),

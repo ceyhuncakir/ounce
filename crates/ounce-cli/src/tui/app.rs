@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cli::RunFilter;
 use crate::commands::filter_runs;
+use crate::commands::plot::{XKind, resolve_x};
 use crate::glyphs::Look;
 use crate::series;
 
@@ -76,6 +77,8 @@ pub(crate) enum Focus {
 pub(crate) enum Input {
     Runs,
     Metrics,
+    /// What the horizontal axis of the charts should be.
+    XAxis,
 }
 
 /// Everything recorded by one run, kept up to date by reading only what was
@@ -184,7 +187,21 @@ pub(crate) struct App {
     /// What everything is drawn with; `d` moves to the next style.
     pub look: Look,
     pub log_y: bool,
-    pub x_time: bool,
+    /// What the charts are drawn against.
+    pub x: XKind,
+    /// The text being typed for a new horizontal axis.
+    pub x_input: String,
+    /// A place on the horizontal axis whose values are read off, in the
+    /// zoomed chart.
+    pub pointer: Option<f64>,
+    /// The stretch of the horizontal axis shown, when not all of it.
+    pub window: Option<(f64, f64)>,
+    /// Set by the view: the horizontal extent of the zoomed chart's data,
+    /// and how many columns it is drawn on.
+    pub span: Option<(f64, f64)>,
+    pub plot_cols: u16,
+    /// Something to tell the user once, such as why a key did nothing.
+    pub notice: Option<String>,
     pub metric_filter: String,
     pub run_filter: String,
     pub input: Option<Input>,
@@ -227,7 +244,13 @@ impl App {
             smooth: 0,
             look: Look::default(),
             log_y: false,
-            x_time: false,
+            x: XKind::Step,
+            x_input: String::new(),
+            pointer: None,
+            window: None,
+            span: None,
+            plot_cols: 80,
+            notice: None,
             metric_filter: String::new(),
             run_filter: String::new(),
             input: None,
@@ -462,11 +485,19 @@ impl App {
             self.help = false;
             return;
         }
+        self.notice = None;
         if let Some(target) = self.input {
             self.type_key(target, key);
             return;
         }
-        match key.code {
+        // Shifted arrows take the big steps that the capital letters do.
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let code = match (key.code, shift) {
+            (KeyCode::Left, true) => KeyCode::Char('H'),
+            (KeyCode::Right, true) => KeyCode::Char('L'),
+            (code, _) => code,
+        };
+        match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Tab => self.set_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
@@ -476,7 +507,19 @@ impl App {
             KeyCode::Char(c @ '1'..='7') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char('s') => self.smooth = (self.smooth + 1) % SMOOTHING.len(),
             KeyCode::Char('y') => self.log_y = !self.log_y,
-            KeyCode::Char('x') => self.x_time = !self.x_time,
+            KeyCode::Char('x') => {
+                // Step and time, turn about; from anything else, back to step.
+                let next = if self.x == XKind::Step {
+                    XKind::Time
+                } else {
+                    XKind::Step
+                };
+                self.set_x(next);
+            }
+            KeyCode::Char('X') => {
+                self.x_input.clear();
+                self.input = Some(Input::XAxis);
+            }
             KeyCode::Char('d') => self.look = self.look.next(),
             KeyCode::Char('c') => self.pinned.clear(),
             KeyCode::Char('/') => {
@@ -486,10 +529,46 @@ impl App {
                 });
             }
             KeyCode::Esc => self.escape(),
-            _ => match self.focus {
-                Focus::Runs => self.runs_key(key.code),
-                Focus::Main => self.main_key(key.code),
+            code => match self.focus {
+                Focus::Runs => self.runs_key(code),
+                Focus::Main => self.main_key(code),
             },
+        }
+    }
+
+    /// Draw the charts against something else. Places along the old axis
+    /// mean nothing on the new one.
+    fn set_x(&mut self, x: XKind) {
+        if self.x != x {
+            self.x = x;
+            self.pointer = None;
+            self.window = None;
+        }
+    }
+
+    /// Every config key any listed run has, by dotted name.
+    fn config_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .runs()
+            .flat_map(|run| ounce::flatten(&run.meta.config).into_iter().map(|(k, _)| k))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Take what was typed as the new horizontal axis, or say why not.
+    fn apply_x_input(&mut self) {
+        let mut metrics: Vec<String> = self
+            .runs()
+            .flat_map(|run| run.summary.metrics.keys().cloned())
+            .collect();
+        metrics.sort();
+        metrics.dedup();
+        let names: Vec<&str> = metrics.iter().map(String::as_str).collect();
+        match resolve_x(&self.x_input, &names, &self.config_keys()) {
+            Ok(x) => self.set_x(x),
+            Err(problem) => self.notice = Some(problem.to_string()),
         }
     }
 
@@ -497,9 +576,15 @@ impl App {
         let text = match target {
             Input::Runs => &mut self.run_filter,
             Input::Metrics => &mut self.metric_filter,
+            Input::XAxis => &mut self.x_input,
         };
         match key.code {
-            KeyCode::Enter => self.input = None,
+            KeyCode::Enter => {
+                self.input = None;
+                if target == Input::XAxis {
+                    self.apply_x_input();
+                }
+            }
             KeyCode::Esc => {
                 text.clear();
                 self.input = None;
@@ -520,12 +605,17 @@ impl App {
                 self.panel = 0;
                 self.tensor = 0;
             }
+            Input::XAxis => {}
         }
     }
 
     /// Step back out of whatever is innermost.
     fn escape(&mut self) {
-        if self.zoom {
+        if self.zoom && self.pointer.is_some() {
+            self.pointer = None;
+        } else if self.zoom && self.window.is_some() {
+            self.window = None;
+        } else if self.zoom {
             self.zoom = false;
         } else if self.focus == Focus::Main && !self.metric_filter.is_empty() {
             self.metric_filter.clear();
@@ -546,6 +636,9 @@ impl App {
             if tab.has_charts() || self.tab.has_charts() {
                 self.panel = 0;
                 self.zoom = false;
+                // The two chart tabs do not share a horizontal axis.
+                self.pointer = None;
+                self.window = None;
             }
             self.tab = tab;
             self.scroll = 0;
@@ -633,16 +726,92 @@ impl App {
         }
     }
 
+    /// Move the cursor of the zoomed chart by so many columns. Past the
+    /// edge of a stretch that was zoomed into, the stretch moves along.
+    fn move_cursor_along(&mut self, columns: f64) {
+        let Some((lo, hi)) = self.window.or(self.span) else {
+            return;
+        };
+        let step = (hi - lo) / f64::from(self.plot_cols.max(2) - 1);
+        let (whole_lo, whole_hi) = self.span.unwrap_or((lo, hi));
+        let at = match self.pointer {
+            Some(at) => at + columns * step,
+            // Coming in from the right lands on the newest point, which is
+            // the one most often wanted.
+            None if columns < 0.0 => hi,
+            None => lo,
+        }
+        .clamp(whole_lo.min(lo), whole_hi.max(hi));
+        if let Some((from, to)) = self.window {
+            let shift = if at < from {
+                at - from
+            } else if at > to {
+                at - to
+            } else {
+                0.0
+            };
+            self.window = Some((from + shift, to + shift));
+        }
+        self.pointer = Some(at);
+    }
+
+    /// Show half as much of the horizontal axis, or twice as much, around
+    /// the cursor (or the middle).
+    fn zoom_along(&mut self, closer: bool) {
+        let Some((whole_lo, whole_hi)) = self.span else {
+            return;
+        };
+        let (lo, hi) = self.window.unwrap_or((whole_lo, whole_hi));
+        let centre = self.pointer.unwrap_or((lo + hi) / 2.0).clamp(lo, hi);
+        let width = if closer {
+            (hi - lo) / 2.0
+        } else {
+            (hi - lo) * 2.0
+        };
+        if !closer && width >= whole_hi - whole_lo {
+            self.window = None;
+            return;
+        }
+        // A thousandth of the run is as close as it gets.
+        if closer && width < (whole_hi - whole_lo) / 1024.0 {
+            return;
+        }
+        let mut from = centre - width / 2.0;
+        let mut to = centre + width / 2.0;
+        if from < whole_lo {
+            (from, to) = (whole_lo, to + (whole_lo - from));
+        }
+        if to > whole_hi {
+            (from, to) = (from - (to - whole_hi), whole_hi);
+        }
+        self.window = Some((from.max(whole_lo), to));
+    }
+
     fn charts_key(&mut self, code: KeyCode) {
         let count = self.metric_names().len();
         let last = count.saturating_sub(1);
         let cols = if self.zoom { 1 } else { self.grid.cols.max(1) };
         let per_page = if self.zoom { 1 } else { self.grid.per_page() };
+        // In a zoomed chart, sideways is along the chart.
+        if self.zoom {
+            match code {
+                KeyCode::Left | KeyCode::Char('h') => return self.move_cursor_along(-1.0),
+                KeyCode::Right | KeyCode::Char('l') => return self.move_cursor_along(1.0),
+                KeyCode::Char('H') => return self.move_cursor_along(-10.0),
+                KeyCode::Char('L') => return self.move_cursor_along(10.0),
+                KeyCode::Char('+' | '=') => return self.zoom_along(true),
+                KeyCode::Char('-' | '_') => return self.zoom_along(false),
+                KeyCode::Char('0') => {
+                    self.window = None;
+                    self.pointer = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
         match code {
             KeyCode::Left | KeyCode::Char('h') => {
-                if self.zoom {
-                    self.panel = self.panel.saturating_sub(1);
-                } else if self.panel.is_multiple_of(cols) {
+                if self.panel.is_multiple_of(cols) {
                     self.focus = Focus::Runs;
                 } else {
                     self.panel -= 1;
@@ -670,7 +839,11 @@ impl App {
             }
             KeyCode::Home | KeyCode::Char('g') => self.panel = 0,
             KeyCode::End | KeyCode::Char('G') => self.panel = last,
-            KeyCode::Enter | KeyCode::Char('z') => self.zoom = !self.zoom && count > 0,
+            KeyCode::Enter | KeyCode::Char('z') => {
+                self.zoom = !self.zoom && count > 0;
+                // A cursor belongs to the zoomed chart it was put on.
+                self.pointer = None;
+            }
             _ => {}
         }
     }

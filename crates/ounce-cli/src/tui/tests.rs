@@ -9,9 +9,10 @@ use ounce::{ArtifactOptions, Level, Run, Status, Store};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 
-use super::app::{App, Focus, Tab};
+use super::app::{App, Focus, Input, Tab};
 use super::view::render_to_text;
 use crate::cli::RunFilter;
+use crate::commands::plot::XKind;
 use crate::glyphs::Look;
 
 struct Fixture {
@@ -346,10 +347,15 @@ fn chart_controls_zoom_smooth_scale_and_filter() {
         text.contains("min 0.03333") && text.contains("max 2"),
         "{text}"
     );
-    // Left and right walk through the metrics while zoomed.
-    press(&mut app, KeyCode::Left);
+    // Up and down walk through the metrics while zoomed (left and right
+    // are for moving along the chart).
+    press(&mut app, KeyCode::Up);
     assert!(app.zoom && app.panel == 0);
     assert!(screen(&mut app).contains("1 of 2"));
+    press(&mut app, KeyCode::Char(']'));
+    assert_eq!(app.panel, 1);
+    press(&mut app, KeyCode::Char('['));
+    assert_eq!(app.panel, 0);
     press(&mut app, KeyCode::Esc);
     assert!(!app.zoom);
 
@@ -666,6 +672,250 @@ fn a_run_with_a_total_shows_how_far_along_it_is() {
     assert!(text.contains("25% of 400 steps"), "{text}");
 }
 
+/// The legend line of a run under a zoomed chart.
+fn legend_of(text: &str, run: &str) -> String {
+    text.lines()
+        .find(|l| l.contains(&format!(" {run}  ")) && (l.contains("last ") || l.contains(" at ")))
+        .unwrap_or_else(|| panic!("no legend line for {run} in\n{text}"))
+        .to_owned()
+}
+
+#[test]
+fn a_zoomed_chart_can_be_read_off_and_zoomed_into() {
+    let fixture = Fixture::new("cursor");
+    fixture.populate();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.zoom && app.pointer.is_none());
+    // alpha logged acc = step / 60 for sixty steps.
+    let text = screen(&mut app);
+    assert!(legend_of(&text, "alpha").contains("last 0.9833"), "{text}");
+    assert_eq!(app.span, Some((0.0, 59.0)));
+    assert!(!text.contains('┊'), "no cursor yet:\n{text}");
+
+    // Coming in from the right lands on the newest point.
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.pointer, Some(59.0));
+    let text = screen(&mut app);
+    let line = legend_of(&text, "alpha");
+    assert!(line.contains("0.9833  at step 59"), "{line}");
+    assert!(text.contains('┊'), "the cursor is drawn:\n{text}");
+    assert!(
+        text.contains("cursor") && text.contains("+ - zoom"),
+        "{text}"
+    );
+
+    // Ten columns at a time, back towards the start.
+    let before = app.pointer.unwrap();
+    press(&mut app, KeyCode::Char('H'));
+    let moved = before - app.pointer.unwrap();
+    assert!(moved > 2.0 && moved < 15.0, "ten columns is {moved} steps");
+    app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+    assert!((before - app.pointer.unwrap() - 2.0 * moved).abs() < 1e-9);
+    for _ in 0..500 {
+        press(&mut app, KeyCode::Left);
+    }
+    assert_eq!(app.pointer, Some(0.0), "it stops at the first point");
+    let line = legend_of(&screen(&mut app), "alpha");
+    assert!(line.contains(" 0  at step 0"), "{line}");
+
+    // The value read off is the logged one, exactly.
+    app.pointer = Some(30.2);
+    let line = legend_of(&screen(&mut app), "alpha");
+    assert!(line.contains("0.5  at step 30"), "{line}");
+    // Other charts are read at the same place.
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.panel, 1);
+    app.pointer = Some(30.2);
+    let line = legend_of(&screen(&mut app), "alpha");
+    assert!(
+        line.contains("0.06452  at step 30"),
+        "loss is 2 / 31 there: {line}"
+    );
+
+    // Zooming in halves the stretch around the cursor ...
+    press(&mut app, KeyCode::Char('+'));
+    let (from, to) = app.window.unwrap();
+    assert!(
+        (to - from - 29.5).abs() < 1e-9 && from < 30.2 && to > 30.2,
+        "{from}..{to}"
+    );
+    let text = screen(&mut app);
+    assert!(text.contains("from 15 to 45"), "{text}");
+    assert!(legend_of(&text, "alpha").contains("at step 30"), "{text}");
+    // ... the axis shows just that stretch ...
+    let axis = text
+        .lines()
+        .find(|l| l.contains("20") && l.contains("40"))
+        .unwrap();
+    assert!(!axis.contains(" 0 ") && !axis.contains("50"), "{axis}");
+    // ... and walking past its edge moves it along.
+    for _ in 0..200 {
+        press(&mut app, KeyCode::Right);
+    }
+    let (from, to) = app.window.unwrap();
+    assert_eq!((app.pointer, to), (Some(59.0), 59.0));
+    assert!((to - from - 29.5).abs() < 1e-9);
+    // Further in, then all the way out again.
+    press(&mut app, KeyCode::Char('='));
+    let (from, to) = app.window.unwrap();
+    assert!(
+        (to - from - 14.75).abs() < 1e-9 && to == 59.0,
+        "{from}..{to}"
+    );
+    press(&mut app, KeyCode::Char('-'));
+    press(&mut app, KeyCode::Char('-'));
+    assert_eq!(app.window, None);
+    press(&mut app, KeyCode::Char('+'));
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!((app.window, app.pointer), (None, None));
+
+    // Escape backs out one thing at a time.
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Char('+'));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.pointer.is_none() && app.window.is_some() && app.zoom);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.window.is_none() && app.zoom);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.zoom);
+    // Outside a zoomed chart the arrows move between charts, as before.
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Right);
+    assert_eq!((app.panel, app.pointer), (1, None));
+}
+
+#[test]
+fn charts_can_be_drawn_against_a_metric_or_a_setting() {
+    let fixture = Fixture::new("xaxis");
+    // Three runs that differ in their learning rate.
+    for (name, lr) in [("slow", 0.0001), ("mid", 0.01), ("fast", 1.0)] {
+        let run = ounce::init("proj")
+            .store(fixture.dir.join("store"))
+            .name(name)
+            .capture_git(false)
+            .system_interval(None)
+            .config(json!({"lr": lr, "optimizer": if lr > 0.5 { "sgd" } else { "adam" }}))
+            .start()
+            .unwrap();
+        for step in 0..40u64 {
+            run.log([
+                ("loss", lr + 1.0 / (step as f64 + 1.0)),
+                ("epoch", (step / 10) as f64),
+            ]);
+        }
+        run.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut app = fixture.app();
+    assert_eq!(app.x, XKind::Step);
+
+    // Against another metric.
+    press(&mut app, KeyCode::Char('X'));
+    assert_eq!(app.input, Some(Input::XAxis));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("draw against: ") && text.contains("esc cancels"),
+        "{text}"
+    );
+    type_text(&mut app, "epoch");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!((app.input, &app.x), (None, &XKind::Metric("epoch".into())));
+    let text = screen(&mut app);
+    assert!(text.contains("against epoch"), "{text}");
+    // The horizontal axis now runs over the epochs, 0 to 3.
+    assert!(
+        text.lines()
+            .any(|l| l.contains(" 1 ") && l.contains(" 2 ") && l.contains('3')),
+        "{text}"
+    );
+    assert!(has_chart(&text));
+
+    // Against a setting: one point for each listed run, not just the
+    // selected one.
+    press(&mut app, KeyCode::Char('X'));
+    type_text(&mut app, "lr");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.x, XKind::Config("lr".into()));
+    let text = screen(&mut app);
+    assert!(text.contains("each run's last value against lr"), "{text}");
+    assert!(text.contains(" loss  3 runs"), "{text}");
+    assert_eq!(
+        text.matches('●').count(),
+        3 + 3,
+        "a mark per run on each of the two charts:\n{text}"
+    );
+    // Learning rates four orders of magnitude apart: a log axis.
+    assert!(text.contains("0.0001") && text.contains("0.01"), "{text}");
+    // Zoomed, it names the runs at the extremes.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.panel, 1);
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(text.contains("lowest 0.0251 (slow, lr 0.0001)"), "{text}");
+    assert!(text.contains("highest 1.025 (fast, lr 1)"), "{text}");
+    // There is no "along" a chart of points: the cursor keys do nothing.
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.pointer, None);
+    press(&mut app, KeyCode::Esc);
+
+    // A setting that is not a number gets a place per name.
+    press(&mut app, KeyCode::Char('X'));
+    type_text(&mut app, "optimizer");
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    let axis = text
+        .lines()
+        .find(|l| l.contains("adam"))
+        .expect("names on the axis");
+    assert!(
+        axis.find("adam").unwrap() < axis.find("sgd").unwrap(),
+        "{text}"
+    );
+
+    // Something that is neither is said, once, and changes nothing.
+    press(&mut app, KeyCode::Char('X'));
+    type_text(&mut app, "nonsense");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.x, XKind::Config("optimizer".into()));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("'nonsense' is not step, time, a logged metric"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Char('j'));
+    assert!(!screen(&mut app).contains("nonsense"));
+    // Escape while typing changes nothing either.
+    press(&mut app, KeyCode::Char('X'));
+    type_text(&mut app, "epoch");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.x, XKind::Config("optimizer".into()));
+
+    // `x` goes back to the step, then to time and back.
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.x, XKind::Step);
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.x, XKind::Time);
+    assert!(screen(&mut app).contains("against time"));
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.x, XKind::Step);
+
+    // All of it in ASCII too.
+    app.look = Look::Ascii;
+    for word in ["epoch", "lr", "optimizer"] {
+        press(&mut app, KeyCode::Char('X'));
+        type_text(&mut app, word);
+        assert!(screen(&mut app).is_ascii());
+        press(&mut app, KeyCode::Enter);
+        let text = screen(&mut app);
+        assert!(text.is_ascii(), "{word}:\n{text}");
+    }
+}
+
 #[test]
 fn a_copy_of_a_remote_store_says_whose_it_is_and_how_fresh() {
     let fixture = Fixture::new("mirror");
@@ -809,10 +1059,12 @@ fn the_ascii_style_never_leaves_ascii() {
     }
     press(&mut app, KeyCode::Char('1'));
     press(&mut app, KeyCode::Right);
-    for key in ['s', 'y', 'x', 'z'] {
+    for key in ['s', 'y', 'x', 'z', 'h', '+', 'H'] {
         press(&mut app, KeyCode::Char(key));
         check(&mut app, &format!("after {key}"));
     }
+    assert!(app.zoom && app.pointer.is_some() && app.window.is_some());
+    press(&mut app, KeyCode::Char('0'));
     press(&mut app, KeyCode::Char('/'));
     type_text(&mut app, "lo");
     check(&mut app, "typing a filter");

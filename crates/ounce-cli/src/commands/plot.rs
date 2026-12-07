@@ -84,6 +84,47 @@ pub(crate) fn resolve_x(text: &str, metrics: &[&str], config_keys: &[String]) ->
     }
 }
 
+/// A run's value for a config key, by dotted name.
+pub(crate) fn setting(run: &RunInfo, key: &str) -> Option<Value> {
+    flatten(&run.meta.config)
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_null())
+}
+
+/// A horizontal axis for the values of one setting across runs. Numbers go
+/// on a number line; anything else gets a position of its own, by name.
+pub(crate) struct SettingAxis {
+    /// The names of the positions 0, 1, 2 ...; empty for a number line.
+    pub categories: Vec<String>,
+}
+
+impl SettingAxis {
+    pub(crate) fn new(values: &[Value]) -> SettingAxis {
+        let mut categories: Vec<String> = Vec::new();
+        if !values.iter().all(Value::is_number) {
+            categories = values.iter().map(fmt::value).collect();
+            categories.sort();
+            categories.dedup();
+        }
+        SettingAxis { categories }
+    }
+
+    /// Where a value goes along the axis.
+    pub(crate) fn place(&self, value: &Value) -> f64 {
+        if self.categories.is_empty() {
+            value.as_f64().unwrap_or(f64::NAN)
+        } else {
+            let text = fmt::value(value);
+            self.categories
+                .iter()
+                .position(|c| *c == text)
+                .map_or(f64::NAN, |at| at as f64)
+        }
+    }
+}
+
 /// One line of the legend under a chart, before its columns are aligned.
 struct Entry {
     swatch: String,
@@ -577,13 +618,7 @@ fn plot_against_setting(
     if args.smooth > 0.0 {
         bail!("there is nothing to smooth in one point per run");
     }
-    let setting = |run: &RunInfo| -> Option<Value> {
-        flatten(&run.meta.config)
-            .into_iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .filter(|v| !v.is_null())
-    };
+    let setting = |run: &RunInfo| setting(run, key);
     let having: Vec<(&RunInfo, Value)> = runs
         .iter()
         .filter_map(|run| Some((run, setting(run)?)))
@@ -591,22 +626,10 @@ fn plot_against_setting(
     if having.is_empty() {
         bail!("none of these runs has '{key}' in its config");
     }
-    // Numbers go on a number line; anything else is a category of its own.
-    let numeric = having.iter().all(|(_, v)| v.is_number());
-    let mut categories: Vec<String> = Vec::new();
-    if !numeric {
-        categories = having.iter().map(|(_, v)| fmt::value(v)).collect();
-        categories.sort();
-        categories.dedup();
-    }
-    let place = |value: &Value| -> f64 {
-        if numeric {
-            value.as_f64().unwrap_or(f64::NAN)
-        } else {
-            let text = fmt::value(value);
-            categories.iter().position(|c| *c == text).unwrap_or(0) as f64
-        }
-    };
+    let values: Vec<Value> = having.iter().map(|(_, v)| v.clone()).collect();
+    let axis = SettingAxis::new(&values);
+    let (numeric, categories) = (axis.categories.is_empty(), &axis.categories);
+    let place = |value: &Value| axis.place(value);
     if args.log_x && !numeric {
         bail!("'{key}' is not a number in every run: it cannot go on a log axis");
     }
@@ -728,7 +751,7 @@ fn plot_against_setting(
             log_x: args.log_x,
             grid: color,
             x_range,
-            x_names: &categories,
+            x_names: categories,
             ..Chart::new(&lines, ctx.look)
         };
         write!(
