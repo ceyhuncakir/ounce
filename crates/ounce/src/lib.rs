@@ -40,6 +40,8 @@
 //! # Ok::<(), ounce::Error>(())
 //! ```
 
+#![warn(missing_docs)]
+
 mod artifact;
 mod error;
 mod meta;

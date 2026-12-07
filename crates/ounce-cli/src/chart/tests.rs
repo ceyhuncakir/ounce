@@ -53,13 +53,18 @@ fn inked(cells: &[char]) -> Vec<usize> {
 
 fn decay() -> Vec<(f64, f64)> {
     (0..=200)
-        .map(|i| (i as f64, 2.0 * (-(i as f64) / 40.0).exp()))
+        .map(|i| (f64::from(i), 2.0 * (-f64::from(i) / 40.0).exp()))
         .collect()
 }
 
 fn wave() -> Vec<(f64, f64)> {
     (0..=60)
-        .map(|i| (i as f64, (i as f64 / 60.0 * std::f64::consts::TAU).sin()))
+        .map(|i| {
+            (
+                f64::from(i),
+                (f64::from(i) / 60.0 * std::f64::consts::TAU).sin(),
+            )
+        })
         .collect()
 }
 
@@ -166,7 +171,7 @@ fn the_fine_styles_follow_the_same_curve_in_dots_and_blocks() {
 
 #[test]
 fn every_style_draws_a_rising_line_from_bottom_left_to_top_right() {
-    let points: Vec<(f64, f64)> = (0..=100).map(|i| (i as f64, i as f64)).collect();
+    let points: Vec<(f64, f64)> = (0..=100).map(|i| (f64::from(i), f64::from(i))).collect();
     for look in Look::ALL {
         let glyphs = look.glyphs();
         let rows = render(&[line(points.clone())], 40, 12, look);
@@ -225,7 +230,7 @@ fn every_style_draws_a_rising_line_from_bottom_left_to_top_right() {
 fn a_value_is_drawn_on_the_row_that_is_labelled_with_it() {
     // Level at 1 for the first half, at 3 for the second.
     let points: Vec<(f64, f64)> = (0..=40)
-        .map(|i| (i as f64, if i < 20 { 1.0 } else { 3.0 }))
+        .map(|i| (f64::from(i), if i < 20 { 1.0 } else { 3.0 }))
         .collect();
     for look in Look::ALL {
         let tick = look.glyphs().tick_y;
@@ -356,7 +361,7 @@ fn non_finite_points_are_skipped_and_do_not_distort_the_scale() {
 #[test]
 fn a_log_axis_labels_powers_of_ten() {
     let points: Vec<(f64, f64)> = (0..=60)
-        .map(|i| (i as f64, 10f64.powf(-(i as f64) / 10.0)))
+        .map(|i| (f64::from(i), 10f64.powf(-f64::from(i) / 10.0)))
         .collect();
     let log = |lines, look| Chart {
         log_y: true,
@@ -373,7 +378,7 @@ fn a_log_axis_labels_powers_of_ten() {
     }
     // Over a short range the in-between values are labelled too.
     let narrow: Vec<(f64, f64)> = (0..=40)
-        .map(|i| (i as f64, 0.03 * 1.12f64.powi(i)))
+        .map(|i| (f64::from(i), 0.03 * 1.12f64.powi(i)))
         .collect();
     let lines = [line(narrow)];
     let labels = rows_of(&log(&lines, Look::Line), 50, 22).join("\n");
@@ -382,7 +387,7 @@ fn a_log_axis_labels_powers_of_ten() {
     }
     // And a range within one factor of two still gets labels.
     let tiny: Vec<(f64, f64)> = (0..=10)
-        .map(|i| (i as f64, 3.0 + i as f64 * 0.05))
+        .map(|i| (f64::from(i), 3.0 + f64::from(i) * 0.05))
         .collect();
     let lines = [line(tiny)];
     let labels = rows_of(&log(&lines, Look::Line), 50, 12).join("\n");
@@ -393,7 +398,7 @@ fn a_log_axis_labels_powers_of_ten() {
 fn a_time_axis_uses_clock_friendly_ticks() {
     let points: Vec<(f64, f64)> = (0..=7200)
         .step_by(60)
-        .map(|s| (s as f64, s as f64))
+        .map(|s| (f64::from(s), f64::from(s)))
         .collect();
     let timed = |lines| Chart {
         x_axis: XAxis::Time,
@@ -406,7 +411,9 @@ fn a_time_axis_uses_clock_friendly_ticks() {
         labels.contains("30m") && labels.contains("1h") && labels.contains("2h"),
         "{labels}"
     );
-    let short: Vec<(f64, f64)> = (0..=10).map(|i| (i as f64 / 10.0, i as f64)).collect();
+    let short: Vec<(f64, f64)> = (0..=10)
+        .map(|i| (f64::from(i) / 10.0, f64::from(i)))
+        .collect();
     let lines = [line(short)];
     let rows = rows_of(&timed(&lines), 70, 10);
     assert!(
@@ -420,7 +427,7 @@ fn a_time_axis_uses_clock_friendly_ticks() {
 fn a_million_points_render_quickly_and_none_of_them_is_hidden() {
     // Jumping between 0 and 1 a million times: denser than any screen.
     let points: Vec<(f64, f64)> = (0..1_000_000)
-        .map(|i| (i as f64, if i % 2 == 0 { 0.0 } else { 1.0 }))
+        .map(|i| (f64::from(i), if i % 2 == 0 { 0.0 } else { 1.0 }))
         .collect();
     let lines = [line(points)];
     for look in Look::ALL {
@@ -454,7 +461,7 @@ fn a_million_points_render_quickly_and_none_of_them_is_hidden() {
             // extremes.
             Look::Line | Look::Ascii => {
                 let glyphs = look.glyphs();
-                let middle = (top + bottom) / 2;
+                let middle = usize::midpoint(top, bottom);
                 assert!(
                     plot[middle]
                         .iter()
@@ -475,7 +482,7 @@ fn a_million_points_render_quickly_and_none_of_them_is_hidden() {
 fn a_spike_between_columns_shows_as_a_whisker() {
     // Level at 1, with one point in a thousand at 9.
     let points: Vec<(f64, f64)> = (0..4000)
-        .map(|i| (i as f64, if i == 2000 { 9.0 } else { 1.0 }))
+        .map(|i| (f64::from(i), if i == 2000 { 9.0 } else { 1.0 }))
         .collect();
     for (look, level, whisker) in [(Look::Line, '─', '┊'), (Look::Ascii, '-', ':')] {
         let rows = render(&[line(points.clone())], 60, 14, look);
@@ -595,9 +602,19 @@ fn markers_tell_lines_apart_without_colour() {
         let markers = look.glyphs().markers;
         // Three lines: two apart, and a third lying exactly on the second.
         let lines = [
-            line((0..=50).map(|i| (i as f64, i as f64)).collect()).marked(Some(markers[0])),
-            line((0..=50).map(|i| (i as f64, 50.0 - i as f64)).collect()).marked(Some(markers[1])),
-            line((0..=50).map(|i| (i as f64, 50.0 - i as f64)).collect()).marked(Some(markers[2])),
+            line((0..=50).map(|i| (f64::from(i), f64::from(i))).collect()).marked(Some(markers[0])),
+            line(
+                (0..=50)
+                    .map(|i| (f64::from(i), 50.0 - f64::from(i)))
+                    .collect(),
+            )
+            .marked(Some(markers[1])),
+            line(
+                (0..=50)
+                    .map(|i| (f64::from(i), 50.0 - f64::from(i)))
+                    .collect(),
+            )
+            .marked(Some(markers[2])),
         ];
         let rows = render(&lines, 60, 14, look);
         let text = rows.join("\n");
@@ -656,7 +673,7 @@ fn buffer_text_trims_blanks_and_groups_colour_runs() {
 #[test]
 fn a_band_is_a_haze_behind_its_line() {
     // A level line at 5 with a band from 2 to 8 around it.
-    let mean: Vec<(f64, f64)> = (0..=20).map(|i| (i as f64, 5.0)).collect();
+    let mean: Vec<(f64, f64)> = (0..=20).map(|i| (f64::from(i), 5.0)).collect();
     let band = vec![(0.0, 2.0, 8.0), (20.0, 2.0, 8.0)];
     let lines = [line(mean).with_band(band)];
     for look in Look::ALL {
@@ -752,7 +769,7 @@ fn points_in_no_order_are_marks_not_a_scribble() {
 
 #[test]
 fn a_stretch_of_the_axis_can_be_pinned() {
-    let points: Vec<(f64, f64)> = (0..=100).map(|i| (i as f64, i as f64)).collect();
+    let points: Vec<(f64, f64)> = (0..=100).map(|i| (f64::from(i), f64::from(i))).collect();
     let lines = [line(points)];
     for look in Look::ALL {
         let pinned = Chart {
@@ -873,7 +890,7 @@ fn a_log_horizontal_axis_and_named_positions() {
 
 #[test]
 fn a_cursor_is_a_dotted_line_from_top_to_bottom() {
-    let points: Vec<(f64, f64)> = (0..=100).map(|i| (i as f64, 50.0)).collect();
+    let points: Vec<(f64, f64)> = (0..=100).map(|i| (f64::from(i), 50.0)).collect();
     let lines = [line(points)];
     for look in Look::ALL {
         let whisker = look.glyphs().whisker;

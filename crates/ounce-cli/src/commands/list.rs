@@ -119,7 +119,7 @@ fn sort_runs(
         });
     };
     let by_number = |runs: &mut [RunInfo], number: &dyn Fn(&RunInfo) -> Option<f64>| {
-        runs.sort_by(|a, b| compare_present(number(a), number(b), reverse, |x, y| x.total_cmp(y)));
+        runs.sort_by(|a, b| compare_present(number(a), number(b), reverse, f64::total_cmp));
     };
     match key.unwrap_or("created") {
         // Runs arrive newest first; that is the natural order for "created".
@@ -262,7 +262,7 @@ fn ls_groups(
                 of(a, metric).map(|s| s.mean),
                 of(b, metric).map(|s| s.mean),
                 args.reverse,
-                |x, y| x.total_cmp(y),
+                f64::total_cmp,
             )
         });
     } else if args.reverse {
@@ -350,7 +350,7 @@ fn ls_groups(
     } else {
         let mut ranked: Vec<(u8, &str)> =
             names.iter().map(|name| (interest(name), *name)).collect();
-        ranked.sort();
+        ranked.sort_unstable();
         ranked.into_iter().map(|(_, name)| name).collect()
     };
     let mut used: usize = columns.iter().map(|c| c.width() + 2).sum();
@@ -479,7 +479,7 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
     columns.push(Column::new(
         "STEP",
         Align::Right,
-        cells(&|r| Cell::new(r.last_step().map(fmt::count).unwrap_or_else(|| "-".into()))),
+        cells(&|r| Cell::new(r.last_step().map_or_else(|| "-".into(), fmt::count))),
     ));
     // How far along, for runs that said how far they mean to go; and how
     // long the ones still going have left.
@@ -685,7 +685,7 @@ pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
     table.row(row(
         "step",
         Paint::DIM,
-        each(&|r| Cell::new(r.last_step().map(fmt::count).unwrap_or_else(|| "-".into()))),
+        each(&|r| Cell::new(r.last_step().map_or_else(|| "-".into(), fmt::count))),
     ));
 
     // Config: by default only what sets the runs apart.
@@ -834,7 +834,7 @@ mod tests {
     #[test]
     fn missing_values_sort_last_in_both_directions() {
         let cmp = |a: Option<f64>, b: Option<f64>, reverse| {
-            compare_present(a, b, reverse, |x, y| x.total_cmp(y))
+            compare_present(a, b, reverse, f64::total_cmp)
         };
         assert_eq!(cmp(Some(1.0), Some(2.0), false), Ordering::Less);
         assert_eq!(cmp(Some(1.0), Some(2.0), true), Ordering::Greater);

@@ -26,7 +26,7 @@ struct Syncing {
 }
 
 impl Syncing {
-    fn start(remote: Remote, every: Duration) -> Syncing {
+    fn start(remote: Remote, every: Duration) -> Self {
         let problem = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, stopped) = (Arc::clone(&problem), Arc::clone(&stop));
@@ -45,11 +45,13 @@ impl Syncing {
                     unattended: true,
                     ..SyncOptions::default()
                 });
-                let mut problem = shared.lock().unwrap_or_else(|p| p.into_inner());
+                let mut problem = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *problem = result.err().map(|e| format!("{e:#}"));
             }
         });
-        Syncing { problem, stop }
+        Self { problem, stop }
     }
 }
 
@@ -59,6 +61,10 @@ impl Drop for Syncing {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_ref_mut,
+    reason = "every command has the same signature, so that they can be dispatched alike"
+)]
 pub fn run(ctx: &mut Ctx<'_>, args: &UiArgs) -> Result<()> {
     if !io::stdout().is_terminal() {
         bail!(

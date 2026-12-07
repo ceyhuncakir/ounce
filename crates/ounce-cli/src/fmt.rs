@@ -217,23 +217,20 @@ fn local(t: f64) -> Option<chrono::DateTime<Local>> {
 
 /// Local date and time: `2026-12-06 15:30:12`.
 pub fn datetime(t: f64) -> String {
-    local(t)
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| "-".to_owned())
+    local(t).map_or_else(
+        || "-".to_owned(),
+        |d| d.format("%Y-%m-%d %H:%M:%S").to_string(),
+    )
 }
 
 /// Local date: `2026-12-06`.
 pub fn date(t: f64) -> String {
-    local(t)
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "-".to_owned())
+    local(t).map_or_else(|| "-".to_owned(), |d| d.format("%Y-%m-%d").to_string())
 }
 
 /// Local time of day: `15:30:12`.
 pub fn clock(t: f64) -> String {
-    local(t)
-        .map(|d| d.format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "-".to_owned())
+    local(t).map_or_else(|| "-".to_owned(), |d| d.format("%H:%M:%S").to_string())
 }
 
 /// A size in bytes: `512 B`, `1.5 MB`, `2.31 GB`.

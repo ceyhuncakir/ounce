@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -32,7 +32,7 @@ use crate::store::{
 use crate::summary::{METRICS_FILE, Pace, SUMMARY_FILE, Summary};
 use crate::system::Sampler;
 use crate::tensor::{DEFAULT_BINS, TensorStats};
-use crate::util::{hostname, now, random_id, valid_ident, write_atomic};
+use crate::util::{StepCounter, hostname, now, random_id, valid_ident, write_atomic};
 
 /// Messages waiting for the writer. When the queue is full, logging blocks
 /// until the writer catches up instead of growing without bound.
@@ -128,7 +128,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere must not stop a run from being closed properly.
     mutex
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +158,7 @@ enum Resume {
 /// # Ok::<(), ounce::Error>(())
 /// ```
 #[derive(Clone, Debug)]
+#[must_use = "a run is only created by `start()`"]
 pub struct Init {
     project: Option<String>,
     store: Option<PathBuf>,
@@ -187,13 +188,15 @@ pub fn init(project: impl Into<String>) -> Init {
 
 impl Default for Init {
     fn default() -> Self {
-        Init::new()
+        Self::new()
     }
 }
 
 impl Init {
-    pub fn new() -> Init {
-        Init {
+    /// A run with every setting at its default. [`crate::init`] is the usual
+    /// way in.
+    pub fn new() -> Self {
+        Self {
             project: None,
             store: None,
             name: None,
@@ -270,16 +273,19 @@ impl Init {
         self
     }
 
+    /// Add a label to filter by.
     pub fn tag(mut self, tag: impl Into<String>) -> Self {
         self.tags.push(tag.into());
         self
     }
 
+    /// Add several labels.
     pub fn tags<T: Into<String>>(mut self, tags: impl IntoIterator<Item = T>) -> Self {
         self.tags.extend(tags.into_iter().map(Into::into));
         self
     }
 
+    /// Free-form notes about the run.
     pub fn notes(mut self, notes: impl Into<String>) -> Self {
         self.notes = Some(notes.into());
         self
@@ -349,6 +355,13 @@ impl Init {
     }
 
     /// Create (or resume) the run and start its writer.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a setting is invalid (an id or name that cannot be used, a
+    /// config that cannot be serialised), when the store or the run's directory
+    /// cannot be created, and when the run to resume does not exist or is still
+    /// being written by another process.
     pub fn start(self) -> Result<Run> {
         if let Some(problem) = &self.problem {
             return Err(Error::invalid(problem.clone()));
@@ -386,87 +399,83 @@ impl Init {
             .command
             .clone()
             .unwrap_or_else(|| std::env::args().collect());
-        let (meta, dir, summary) = match existing {
-            Some(info) => {
-                if info.status() == Status::Running {
-                    return Err(Error::invalid(format!(
-                        "run {} ({}) is still being written by process {} on {}",
-                        info.meta.id, info.meta.name, info.meta.pid, info.meta.host
-                    )));
+        let (meta, dir, summary) = if let Some(info) = existing {
+            if info.status() == Status::Running {
+                return Err(Error::invalid(format!(
+                    "run {} ({}) is still being written by process {} on {}",
+                    info.meta.id, info.meta.name, info.meta.pid, info.meta.host
+                )));
+            }
+            let heartbeat = info.summary.heartbeat;
+            let settings = self.clone();
+            let cwd = cwd.clone();
+            let meta = update_meta(&info.dir, move |m| {
+                if m.status == Status::Running {
+                    // The previous stretch crashed; credit what it did.
+                    m.runtime += (heartbeat - m.started).max(0.0);
                 }
-                let heartbeat = info.summary.heartbeat;
-                let settings = self.clone();
-                let cwd = cwd.clone();
-                let meta = update_meta(&info.dir, move |m| {
-                    if m.status == Status::Running {
-                        // The previous stretch crashed; credit what it did.
-                        m.runtime += (heartbeat - m.started).max(0.0);
+                m.status = Status::Running;
+                m.started = started;
+                m.ended = None;
+                m.error = None;
+                m.resumes += 1;
+                hostname().clone_into(&mut m.host);
+                m.pid = std::process::id();
+                m.cwd = cwd.to_string_lossy().into_owned();
+                m.command = command;
+                m.config.extend(settings.config);
+                m.env.extend(settings.env);
+                for tag in settings.tags {
+                    if !m.tags.contains(&tag) {
+                        m.tags.push(tag);
                     }
-                    m.status = Status::Running;
-                    m.started = started;
-                    m.ended = None;
-                    m.error = None;
-                    m.resumes += 1;
-                    m.host = hostname().to_owned();
-                    m.pid = std::process::id();
-                    m.cwd = cwd.to_string_lossy().into_owned();
-                    m.command = command;
-                    m.config.extend(settings.config);
-                    m.env.extend(settings.env);
-                    for tag in settings.tags {
-                        if !m.tags.contains(&tag) {
-                            m.tags.push(tag);
-                        }
-                    }
-                    if let Some(notes) = settings.notes {
-                        m.notes = notes;
-                    }
-                    if settings.total_steps.is_some() {
-                        m.total_steps = settings.total_steps;
-                    }
-                })?;
-                (meta, info.dir, info.summary)
-            }
-            None => {
-                let (id, dir) = create_run_dir(&store, self.id.as_deref())?;
-                let project = self.project.clone().unwrap_or_else(|| {
-                    cwd.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| "default".to_owned())
-                });
-                let name = self
-                    .name
-                    .clone()
-                    .map(|n| n.trim().to_owned())
-                    .unwrap_or_else(|| names::generate(store.run_count()));
-                let meta = RunMeta {
-                    format: FORMAT_VERSION,
-                    id,
-                    name,
-                    project,
-                    status: Status::Running,
-                    created: started,
-                    started,
-                    ended: None,
-                    runtime: 0.0,
-                    config: self.config.clone(),
-                    summary: Map::new(),
-                    tags: dedup(self.tags.clone()),
-                    notes: self.notes.clone().unwrap_or_default(),
-                    host: hostname().to_owned(),
-                    pid: std::process::id(),
-                    cwd: cwd.to_string_lossy().into_owned(),
-                    command,
-                    git: None,
-                    env: self.env.clone(),
-                    error: None,
-                    resumes: 0,
-                    total_steps: self.total_steps,
-                };
-                meta.save(&dir)?;
-                (meta, dir, Summary::default())
-            }
+                }
+                if let Some(notes) = settings.notes {
+                    m.notes = notes;
+                }
+                if settings.total_steps.is_some() {
+                    m.total_steps = settings.total_steps;
+                }
+            })?;
+            (meta, info.dir, info.summary)
+        } else {
+            let (id, dir) = create_run_dir(&store, self.id.as_deref())?;
+            let project = self.project.clone().unwrap_or_else(|| {
+                cwd.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "default".to_owned())
+            });
+            let name = self.name.clone().map_or_else(
+                || names::generate(store.run_count()),
+                |n| n.trim().to_owned(),
+            );
+            let meta = RunMeta {
+                format: FORMAT_VERSION,
+                id,
+                name,
+                project,
+                status: Status::Running,
+                created: started,
+                started,
+                ended: None,
+                runtime: 0.0,
+                config: self.config.clone(),
+                summary: Map::new(),
+                tags: dedup(self.tags.clone()),
+                notes: self.notes.clone().unwrap_or_default(),
+                host: hostname().to_owned(),
+                pid: std::process::id(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                command,
+                git: None,
+                env: self.env.clone(),
+                error: None,
+                resumes: 0,
+                total_steps: self.total_steps,
+            };
+            meta.save(&dir)?;
+            (meta, dir, Summary::default())
         };
 
         // Pick up artifact versions from before a resume.
@@ -491,7 +500,7 @@ impl Init {
         // A request to stop was meant for the stretch of work it arrived in.
         let _ = std::fs::remove_file(dir.join(STOP_FILE));
 
-        let last_step = Arc::new(AtomicI64::new(summary.step.map(|s| s as i64).unwrap_or(-1)));
+        let last_step = Arc::new(StepCounter::new(summary.step));
         let error = Arc::new(Mutex::new(None));
         let stop = Arc::new(StopFlag::default());
         let writer = Writer::open(
@@ -563,7 +572,7 @@ fn dedup(tags: Vec<String>) -> Vec<String> {
 fn create_run_dir(store: &Store, wanted: Option<&str>) -> Result<(String, PathBuf)> {
     let runs = store.runs_dir();
     for _ in 0..32 {
-        let id = wanted.map(str::to_owned).unwrap_or_else(|| random_id(8));
+        let id = wanted.map_or_else(|| random_id(8), str::to_owned);
         let dir = runs.join(&id);
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok((id, dir)),
@@ -703,8 +712,7 @@ struct Shared {
     dir: PathBuf,
     store: Store,
     tx: SyncSender<Msg>,
-    /// Step of the latest log call, or -1 before the first.
-    last_step: Arc<AtomicI64>,
+    last_step: Arc<StepCounter>,
     closed: AtomicBool,
     detached: AtomicBool,
     stop: Arc<StopFlag>,
@@ -751,14 +759,12 @@ impl Shared {
     }
 
     fn current_step(&self) -> Option<u64> {
-        u64::try_from(self.last_step.load(Ordering::Relaxed)).ok()
+        self.last_step.last()
     }
 
     fn background_error(&self) -> Result<()> {
-        match lock(&self.error).clone() {
-            Some(msg) => Err(Error::Background(msg)),
-            None => Ok(()),
-        }
+        let error = lock(&self.error).clone();
+        error.map_or(Ok(()), |msg| Err(Error::Background(msg)))
     }
 
     fn finish(&self, status: Status, error: Option<String>) -> Result<()> {
@@ -778,14 +784,17 @@ impl Shared {
             status
         };
         drop(lock(&self.sampler).take());
-        if let Some(capture) = lock(&self.capture).take() {
+        // Each lock is let go before its thread is waited for.
+        let capture = lock(&self.capture).take();
+        if let Some(capture) = capture {
             let _ = capture.join();
         }
         let (ack, done) = mpsc::sync_channel(1);
         if self.tx.send(Msg::Finish { status, error, ack }).is_ok() {
             let _ = done.recv();
         }
-        if let Some(worker) = lock(&self.worker).take() {
+        let worker = lock(&self.worker).take();
+        if let Some(worker) = worker {
             let _ = worker.join();
         }
         self.background_error()
@@ -806,14 +815,17 @@ impl Drop for Shared {
 }
 
 impl Run {
+    /// The run's unique id.
     pub fn id(&self) -> &str {
         &self.shared.id
     }
 
+    /// The run's name.
     pub fn name(&self) -> &str {
         &self.shared.name
     }
 
+    /// The project the run belongs to.
     pub fn project(&self) -> &str {
         &self.shared.project
     }
@@ -823,6 +835,7 @@ impl Run {
         &self.shared.dir
     }
 
+    /// The store the run is written to.
     pub fn store(&self) -> &Store {
         &self.shared.store
     }
@@ -871,12 +884,10 @@ impl Run {
         }
         let step = match step {
             Some(step) => {
-                shared
-                    .last_step
-                    .store(step.min(i64::MAX as u64) as i64, Ordering::Relaxed);
+                shared.last_step.set(step);
                 step
             }
-            None => (shared.last_step.fetch_add(1, Ordering::Relaxed) + 1).max(0) as u64,
+            None => shared.last_step.advance(),
         };
         shared.send(Msg::Scalars {
             step,
@@ -933,6 +944,11 @@ impl Run {
     ///
     /// Attaching the same contents under the same name again returns the
     /// existing version instead of creating a new one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the run has already finished, when `path` cannot be read, and
+    /// when its contents cannot be copied into the store.
     pub fn log_artifact(
         &self,
         path: impl AsRef<Path>,
@@ -1086,16 +1102,23 @@ impl Run {
         self.change_meta(move |m| m.summary.extend(entries));
     }
 
+    /// Replace the run's tags.
     pub fn set_tags(&self, tags: Vec<String>) {
         self.change_meta(move |m| m.tags = dedup(tags));
     }
 
+    /// Replace the run's notes.
     pub fn set_notes(&self, notes: impl Into<String>) {
         let notes = notes.into();
         self.change_meta(move |m| m.notes = notes);
     }
 
     /// Wait until everything logged so far is on disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the background writer hit an error. What was logged after
+    /// that error was not written.
     pub fn flush(&self) -> Result<()> {
         let shared = &self.shared;
         if shared.active() {
@@ -1109,16 +1132,29 @@ impl Run {
 
     /// End the run successfully. Returns an error if any data could not be
     /// written. Calling it again does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when any data could not be written.
     pub fn finish(&self) -> Result<()> {
         self.shared.finish(Status::Finished, None)
     }
 
     /// End the run as failed, recording why.
+    ///
+    /// # Errors
+    ///
+    /// Fails when any data could not be written.
     pub fn fail(&self, error: impl Into<String>) -> Result<()> {
         self.shared.finish(Status::Failed, Some(error.into()))
     }
 
     /// End the run with a specific final status.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `status` is `Running` or `Crashed`, which are not ways to end
+    /// a run, and when any data could not be written.
     pub fn finish_with(&self, status: Status, error: Option<String>) -> Result<()> {
         if matches!(status, Status::Running | Status::Crashed) {
             return Err(Error::invalid(format!(
@@ -1158,8 +1194,8 @@ struct JsonlFile {
 }
 
 impl JsonlFile {
-    fn new(path: PathBuf) -> JsonlFile {
-        JsonlFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
             path,
             out: None,
             len: 0,
@@ -1239,8 +1275,8 @@ impl Writer {
         output_limit: u64,
         error: Arc<Mutex<Option<String>>>,
         stop: Arc<StopFlag>,
-    ) -> Result<Writer> {
-        let mut writer = Writer {
+    ) -> Result<Self> {
+        let mut writer = Self {
             metrics: JsonlFile::new(dir.join(METRICS_FILE)),
             system: JsonlFile::new(dir.join(SYSTEM_FILE)),
             events: JsonlFile::new(dir.join(EVENTS_FILE)),
@@ -1290,7 +1326,7 @@ impl Writer {
         lock(&self.error).get_or_insert(msg);
     }
 
-    fn append<T: Serialize>(&mut self, which: fn(&mut Writer) -> &mut JsonlFile, record: &T) {
+    fn append<T: Serialize>(&mut self, which: fn(&mut Self) -> &mut JsonlFile, record: &T) {
         self.buf.clear();
         if let Err(e) = serde_json::to_writer(&mut self.buf, record) {
             let path = which(self).path.clone();
@@ -1309,7 +1345,7 @@ impl Writer {
 
     fn scalars(
         &mut self,
-        which: fn(&mut Writer) -> &mut JsonlFile,
+        which: fn(&mut Self) -> &mut JsonlFile,
         step: u64,
         t: f64,
         values: &[(String, f64)],
@@ -1424,7 +1460,7 @@ impl Writer {
             return;
         };
         let request: StopRequest = serde_json::from_slice(&bytes).unwrap_or_default();
-        *lock(&self.stop.reason) = request.reason.clone();
+        lock(&self.stop.reason).clone_from(&request.reason);
         self.stop.requested.store(true, Ordering::SeqCst);
         let event = EventRecord {
             t: now(),
@@ -1451,7 +1487,7 @@ impl Writer {
 
     /// Push everything to disk and refresh the digest and heartbeat.
     fn flush(&mut self) {
-        let files: [fn(&mut Writer) -> &mut JsonlFile; 6] = [
+        let files: [fn(&mut Self) -> &mut JsonlFile; 6] = [
             |w| &mut w.metrics,
             |w| &mut w.system,
             |w| &mut w.events,
@@ -1523,6 +1559,10 @@ impl Writer {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the thread owns its end of the channel, and closes it by ending"
+)]
 fn worker(rx: Receiver<Msg>, mut writer: Writer) {
     loop {
         match rx.recv_timeout(writer.idle_time()) {

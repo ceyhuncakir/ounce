@@ -25,3 +25,6 @@ sysinfo = { version = "0.40", optional = true, default-features = false, feature
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

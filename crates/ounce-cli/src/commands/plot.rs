@@ -101,14 +101,14 @@ pub(crate) struct SettingAxis {
 }
 
 impl SettingAxis {
-    pub(crate) fn new(values: &[Value]) -> SettingAxis {
+    pub(crate) fn new(values: &[Value]) -> Self {
         let mut categories: Vec<String> = Vec::new();
         if !values.iter().all(Value::is_number) {
             categories = values.iter().map(fmt::value).collect();
             categories.sort();
             categories.dedup();
         }
-        SettingAxis { categories }
+        Self { categories }
     }
 
     /// Where a value goes along the axis.
@@ -222,10 +222,13 @@ fn extremes(values: impl IntoIterator<Item = f64>) -> Vec<(&'static str, String)
 fn stretch(args: &PlotArgs, lines: &[Line]) -> Option<(f64, f64)> {
     let (lo, hi) = match (args.from, args.to) {
         (None, None) => return None,
-        (from, to) => chart::x_extent(lines).unwrap_or((
-            from.or(to.map(|to| to - 1.0)).unwrap_or(0.0),
-            to.or(from.map(|from| from + 1.0)).unwrap_or(1.0),
-        )),
+        // With no data to go by, a stretch one unit wide at the end given.
+        (from, to) => chart::x_extent(lines).unwrap_or_else(|| {
+            (
+                from.or_else(|| to.map(|to| to - 1.0)).unwrap_or(0.0),
+                to.or_else(|| from.map(|from| from + 1.0)).unwrap_or(1.0),
+            )
+        }),
     };
     Some((args.from.unwrap_or(lo), args.to.unwrap_or(hi)))
 }
@@ -327,7 +330,7 @@ fn plot_curves(
             }
         })
         .collect::<ounce::Result<_>>()?;
-    let mut names: Vec<&str> = data.iter().flat_map(|d| d.names()).collect();
+    let mut names: Vec<&str> = data.iter().flat_map(Scalars::names).collect();
     names.sort_unstable();
     names.dedup();
     if names.is_empty() {
@@ -358,11 +361,7 @@ fn plot_curves(
         XKind::Time => XAxis::Time,
         XKind::Metric(_) | XKind::Config(_) => XAxis::Value,
     };
-    let chart_width = args
-        .width
-        .map(usize::from)
-        .unwrap_or(ctx.width)
-        .clamp(30, 200) as u16;
+    let chart_width = args.width.map_or(ctx.width, usize::from).clamp(30, 200) as u16;
     let height = args.height.clamp(5, 100);
     let color = ctx.style.color;
     let found = grouping.map(|grouping| groups::group(runs, grouping));
@@ -448,12 +447,10 @@ fn plot_curves(
             _ => {}
         }
         if args.from.is_some() || args.to.is_some() {
-            let edge = |x: Option<f64>| x.map(fmt::num).unwrap_or_else(|| "the end".into());
+            let edge = |x: Option<f64>| x.map_or_else(|| "the end".into(), fmt::num);
             notes.push(format!(
                 "from {} to {}",
-                args.from
-                    .map(fmt::num)
-                    .unwrap_or_else(|| "the start".into()),
+                args.from.map_or_else(|| "the start".into(), fmt::num),
                 edge(args.to)
             ));
         }
@@ -547,19 +544,19 @@ fn plot_curves(
                     let Some(curve) = curve else { continue };
                     let marker = marked.then(|| glyphs.markers[index % glyphs.markers.len()]);
                     let tint = chart::color(index);
-                    if !joined {
-                        lines.push(
-                            Line::new(tint, curve.smooth.clone())
-                                .marked(marker)
-                                .scattered(),
-                        );
-                    } else {
+                    if joined {
                         // The raw data stays visible behind a smoothed line,
                         // where there is colour to keep it in the background.
                         if args.smooth > 0.0 && color && ctx.look.is_fine() {
                             lines.push(Line::new(tint, curve.raw.clone()).faint());
                         }
                         lines.push(Line::new(tint, curve.smooth.clone()).marked(marker));
+                    } else {
+                        lines.push(
+                            Line::new(tint, curve.smooth.clone())
+                                .marked(marker)
+                                .scattered(),
+                        );
                     }
                     entries.push(Entry {
                         swatch: swatch(index, marker),
@@ -648,11 +645,7 @@ fn plot_against_setting(
             names.join(", ")
         );
     }
-    let chart_width = args
-        .width
-        .map(usize::from)
-        .unwrap_or(ctx.width)
-        .clamp(30, 200) as u16;
+    let chart_width = args.width.map_or(ctx.width, usize::from).clamp(30, 200) as u16;
     let height = args.height.clamp(5, 100);
     let color = ctx.style.color;
     let in_range =
@@ -781,6 +774,34 @@ fn plot_against_setting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stretch_is_shown_as_asked_even_without_data() {
+        let asked = |from, to| PlotArgs {
+            from,
+            to,
+            ..PlotArgs::default()
+        };
+        let line = Line::new(ratatui::style::Color::Cyan, vec![(10.0, 1.0), (50.0, 2.0)]);
+        // Nothing asked: the chart decides.
+        assert_eq!(
+            stretch(&asked(None, None), std::slice::from_ref(&line)),
+            None
+        );
+        // One end asked: the data gives the other.
+        assert_eq!(
+            stretch(&asked(Some(20.0), None), std::slice::from_ref(&line)),
+            Some((20.0, 50.0))
+        );
+        assert_eq!(
+            stretch(&asked(None, Some(30.0)), std::slice::from_ref(&line)),
+            Some((10.0, 30.0))
+        );
+        // No data at all: one unit wide, at the end that was given.
+        assert_eq!(stretch(&asked(Some(3.0), None), &[]), Some((3.0, 4.0)));
+        assert_eq!(stretch(&asked(None, Some(10.0)), &[]), Some((9.0, 10.0)));
+        assert_eq!(stretch(&asked(Some(2.0), Some(8.0)), &[]), Some((2.0, 8.0)));
+    }
 
     #[test]
     fn the_horizontal_axis_is_what_the_word_names() {

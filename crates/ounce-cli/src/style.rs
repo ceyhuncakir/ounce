@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 /// How a piece of text should look. Rendered as ANSI escapes when colour is
 /// on, and as the bare text when it is off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
 pub struct Paint {
     /// ANSI foreground code (30-37, 90-97), if any.
     fg: Option<u8>,
@@ -13,45 +14,45 @@ pub struct Paint {
 }
 
 impl Paint {
-    pub const PLAIN: Paint = Paint::new(None);
-    pub const RED: Paint = Paint::new(Some(31));
-    pub const GREEN: Paint = Paint::new(Some(32));
-    pub const YELLOW: Paint = Paint::new(Some(33));
-    pub const BLUE: Paint = Paint::new(Some(34));
-    pub const MAGENTA: Paint = Paint::new(Some(35));
-    pub const CYAN: Paint = Paint::new(Some(36));
-    pub const DIM: Paint = Paint {
+    pub const PLAIN: Self = Self::new(None);
+    pub const RED: Self = Self::new(Some(31));
+    pub const GREEN: Self = Self::new(Some(32));
+    pub const YELLOW: Self = Self::new(Some(33));
+    pub const BLUE: Self = Self::new(Some(34));
+    pub const MAGENTA: Self = Self::new(Some(35));
+    pub const CYAN: Self = Self::new(Some(36));
+    pub const DIM: Self = Self {
         fg: None,
         bold: false,
         dim: true,
     };
-    pub const BOLD: Paint = Paint {
+    pub const BOLD: Self = Self {
         fg: None,
         bold: true,
         dim: false,
     };
 
-    const fn new(fg: Option<u8>) -> Paint {
-        Paint {
+    const fn new(fg: Option<u8>) -> Self {
+        Self {
             fg,
             bold: false,
             dim: false,
         }
     }
 
-    pub const fn bold(mut self) -> Paint {
+    pub const fn bold(mut self) -> Self {
         self.bold = true;
         self
     }
 
-    pub const fn dim(mut self) -> Paint {
+    pub const fn dim(mut self) -> Self {
         self.dim = true;
         self
     }
 
     /// A foreground colour by raw ANSI code.
-    pub const fn code(code: u8) -> Paint {
-        Paint::new(Some(code))
+    pub const fn code(code: u8) -> Self {
+        Self::new(Some(code))
     }
 
     fn sgr(self) -> Option<String> {
@@ -132,15 +133,15 @@ pub struct Cell {
 }
 
 impl Cell {
-    pub fn new(text: impl Into<String>) -> Cell {
-        Cell {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
             text: text.into(),
             paint: Paint::PLAIN,
         }
     }
 
-    pub fn painted(text: impl Into<String>, paint: Paint) -> Cell {
-        Cell {
+    pub fn painted(text: impl Into<String>, paint: Paint) -> Self {
+        Self {
             text: text.into(),
             paint,
         }
@@ -148,8 +149,8 @@ impl Cell {
 }
 
 impl<T: Into<String>> From<T> for Cell {
-    fn from(text: T) -> Cell {
-        Cell::new(text)
+    fn from(text: T) -> Self {
+        Self::new(text)
     }
 }
 
@@ -163,8 +164,8 @@ pub struct Column {
 }
 
 impl Column {
-    pub fn new(header: impl Into<String>, align: Align, cells: Vec<Cell>) -> Column {
-        Column {
+    pub fn new(header: impl Into<String>, align: Align, cells: Vec<Cell>) -> Self {
+        Self {
             header: header.into(),
             align,
             cells,
@@ -184,6 +185,7 @@ impl Column {
 
 /// A table with a header row, columns sized to their contents.
 #[derive(Clone, Debug, Default)]
+#[must_use]
 pub struct Table {
     headers: Vec<String>,
     aligns: Vec<Align>,
@@ -191,11 +193,11 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn new() -> Table {
-        Table::default()
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn column(mut self, header: impl Into<String>, align: Align) -> Table {
+    pub fn column(mut self, header: impl Into<String>, align: Align) -> Self {
         self.headers.push(header.into());
         self.aligns.push(align);
         self
@@ -213,9 +215,9 @@ impl Table {
 
     /// Build a table from whole columns; every column must have one cell
     /// per row.
-    pub fn from_columns(columns: Vec<Column>) -> Table {
+    pub fn from_columns(columns: Vec<Column>) -> Self {
         let rows = columns.iter().map(|c| c.cells.len()).max().unwrap_or(0);
-        let mut table = Table::new();
+        let mut table = Self::new();
         let mut cells: Vec<std::vec::IntoIter<Cell>> = Vec::with_capacity(columns.len());
         for column in columns {
             table.add_column(column.header, column.align);
@@ -259,12 +261,12 @@ impl Table {
                     Align::Left => (0, pad),
                     Align::Right => (pad, 0),
                 };
-                if !cell.is_empty() {
+                if cell.is_empty() {
+                    pending += before + after;
+                } else {
                     text.push_str(&" ".repeat(pending + before));
                     text.push_str(&style.paint(cell, paint));
                     pending = after;
-                } else {
-                    pending += before + after;
                 }
                 pending += 2;
             }

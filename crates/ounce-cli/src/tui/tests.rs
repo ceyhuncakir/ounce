@@ -20,7 +20,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Fixture {
+    fn new(name: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -28,7 +28,7 @@ impl Fixture {
         let dir =
             std::env::temp_dir().join(format!("ounce-tui-{name}-{}-{nanos:x}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        Fixture { dir }
+        Self { dir }
     }
 
     fn store(&self) -> Store {
@@ -160,7 +160,7 @@ fn the_first_screen_lists_runs_and_charts_the_newest() {
     assert!(text.contains("gamma failed"), "{text}");
     assert!(text.contains("q quit"));
     assert!(text.contains("3 runs"));
-    assert!(text.lines().count() == 40);
+    assert_eq!(text.lines().count(), 40);
 }
 
 #[test]
@@ -460,7 +460,7 @@ fn a_running_run_updates_live_and_the_cursor_follows_new_runs() {
     let fixture = Fixture::new("live");
     let run = fixture.start("live-one");
     for i in 0..10 {
-        run.log([("loss", 10.0 - i as f64)]);
+        run.log([("loss", 10.0 - f64::from(i))]);
     }
     run.flush().unwrap();
 

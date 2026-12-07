@@ -39,15 +39,14 @@ impl Ctx<'_> {
     /// The run a command should act on: the reference given, or the newest.
     pub(crate) fn run_or_latest(&self, reference: Option<&str>) -> Result<RunInfo> {
         let store = self.store()?;
-        match reference {
-            Some(reference) => Ok(store.resolve(reference)?),
-            None => {
-                let mut runs = store.runs()?;
-                if runs.is_empty() {
-                    bail!("no runs yet in {}", store.root().display());
-                }
-                Ok(runs.swap_remove(0))
+        if let Some(reference) = reference {
+            Ok(store.resolve(reference)?)
+        } else {
+            let mut runs = store.runs()?;
+            if runs.is_empty() {
+                bail!("no runs yet in {}", store.root().display());
             }
+            Ok(runs.swap_remove(0))
         }
     }
 }

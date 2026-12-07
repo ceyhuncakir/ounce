@@ -22,11 +22,11 @@ use crate::glyphs::Look;
     max_term_width = 100
 )]
 pub struct Cli {
-    /// Store directory [default: $OUNCE_DIR, else the nearest .ounce here or above]
+    /// Store directory [default: $`OUNCE_DIR`, else the nearest .ounce here or above]
     #[arg(short = 'd', long, global = true, value_name = "DIR")]
     pub dir: Option<PathBuf>,
 
-    /// Read a store on another machine, as host:path [default: $OUNCE_REMOTE]
+    /// Read a store on another machine, as host:path [default: $`OUNCE_REMOTE`]
     #[arg(long, global = true, value_name = "WHERE", conflicts_with = "dir")]
     pub remote: Option<String>,
 
@@ -34,7 +34,7 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = ColorWhen::Auto, value_name = "WHEN")]
     pub color: ColorWhen,
 
-    /// What charts are drawn with [default: $OUNCE_STYLE, else blocks]
+    /// What charts are drawn with [default: $`OUNCE_STYLE`, else blocks]
     #[arg(long, global = true, value_enum, value_name = "STYLE")]
     pub style: Option<Look>,
 
@@ -413,7 +413,7 @@ pub struct UiArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct SyncArgs {
-    /// The store to copy, as host:path [default: --remote or $OUNCE_REMOTE]
+    /// The store to copy, as host:path [default: --remote or $`OUNCE_REMOTE`]
     #[arg(value_name = "WHERE")]
     pub from: Option<String>,
     /// Also copy the contents of artifacts

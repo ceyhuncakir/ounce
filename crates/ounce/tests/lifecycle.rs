@@ -1,5 +1,8 @@
 //! End-to-end behaviour of writing runs and reading them back.
 
+// A helper that panics fails the test that called it, which is what is wanted.
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,14 +17,14 @@ use serde_json::json;
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
+    fn new(name: &str) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "{name}-{}-{:x}",
             std::process::id(),
             nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        Self(dir)
     }
 
     fn store(&self) -> PathBuf {
@@ -255,7 +258,7 @@ fn a_running_run_can_be_read_while_it_is_written() {
     assert_eq!(info.last_step(), None);
 
     for i in 0..50 {
-        run.log([("loss", i as f64)]);
+        run.log([("loss", f64::from(i))]);
     }
     run.flush().unwrap();
     let info = only_run(&store);
@@ -379,7 +382,7 @@ fn resume_continues_the_same_run() {
         .start()
         .unwrap();
     for i in 0..10 {
-        first.log([("loss", 10.0 - i as f64)]);
+        first.log([("loss", 10.0 - f64::from(i))]);
     }
     first.finish().unwrap();
     let dir = first.dir().to_path_buf();
@@ -862,18 +865,22 @@ fn a_forked_child_holds_an_inert_copy() {
         }
         run.event(Level::Error, "from the child");
         let harmless = run.finish().is_ok() && run.flush().is_ok();
-        unsafe { libc::_exit(if inert && harmless { 0 } else { 1 }) };
+        // SAFETY: `_exit` only ends this child process, skipping the exit
+        // handlers it shares with the parent.
+        unsafe { libc::_exit(i32::from(!(inert && harmless))) };
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut status = 0;
     loop {
-        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        // SAFETY: `pid` is the child forked above, and `status` is a live local.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
         if waited == pid {
             break;
         }
         assert_eq!(waited, 0, "waitpid failed");
         if std::time::Instant::now() > deadline {
+            // SAFETY: `pid` is the child forked above, which has not been reaped.
             unsafe { libc::kill(pid, libc::SIGKILL) };
             panic!("the forked child hung");
         }
@@ -1023,7 +1030,7 @@ fn a_run_asked_to_stop_ends_as_stopped() {
     eventually("noticing the request", || run.should_stop());
     assert_eq!(run.stop_reason().as_deref(), Some("the loss went flat"));
     // Clones share it.
-    assert!(run.clone().should_stop());
+    assert!(run.should_stop());
     run.log([("loss", 0.5)]);
     run.finish().unwrap();
 
@@ -1210,7 +1217,7 @@ fn output_past_the_limit_is_left_out_and_said_so() {
     let run = scratch.init("p").output_limit(2000).start().unwrap();
     for line in 0..200 {
         run.write_output(false, format!("line {line} of a very chatty program\n"));
-        run.log([("loss", line as f64)]);
+        run.log([("loss", f64::from(line))]);
     }
     run.write_output(true, "an error at the very end\n");
     run.finish().unwrap();

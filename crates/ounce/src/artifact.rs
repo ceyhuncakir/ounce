@@ -19,6 +19,7 @@ use crate::util::random_id;
 
 /// How to attach an artifact.
 #[derive(Clone, Debug)]
+#[must_use = "options do nothing until they are passed to `Run::log_artifact`"]
 pub struct ArtifactOptions {
     /// Artifact name; defaults to the file or directory name.
     pub name: Option<String>,
@@ -26,6 +27,7 @@ pub struct ArtifactOptions {
     pub kind: String,
     /// Extra names for this version, such as `best`.
     pub aliases: Vec<String>,
+    /// Anything worth keeping with this version, such as its validation score.
     pub metadata: Value,
     /// Copy the contents into the store. When false only the path, size and
     /// hash are recorded, which is enough to detect later changes.
@@ -36,7 +38,7 @@ pub struct ArtifactOptions {
 
 impl Default for ArtifactOptions {
     fn default() -> Self {
-        ArtifactOptions {
+        Self {
             name: None,
             kind: "file".to_owned(),
             aliases: Vec::new(),
@@ -48,23 +50,27 @@ impl Default for ArtifactOptions {
 }
 
 impl ArtifactOptions {
+    /// Options for an artifact with this name.
     pub fn named(name: impl Into<String>) -> Self {
-        ArtifactOptions {
+        Self {
             name: Some(name.into()),
-            ..ArtifactOptions::default()
+            ..Self::default()
         }
     }
 
+    /// Set the category.
     pub fn kind(mut self, kind: impl Into<String>) -> Self {
         self.kind = kind.into();
         self
     }
 
+    /// Add an extra name for this version, such as `best`.
     pub fn alias(mut self, alias: impl Into<String>) -> Self {
         self.aliases.push(alias.into());
         self
     }
 
+    /// Attach metadata to this version.
     pub fn metadata(mut self, metadata: Value) -> Self {
         self.metadata = metadata;
         self
@@ -76,6 +82,7 @@ impl ArtifactOptions {
         self
     }
 
+    /// Say which step this version belongs to.
     pub fn step(mut self, step: u64) -> Self {
         self.step = Some(step);
         self
@@ -100,6 +107,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 of a file's contents as lowercase hex, and its length.
+///
+/// # Errors
+///
+/// Fails when the file cannot be opened or read.
 pub fn hash_file(path: &Path) -> io::Result<(String, u64)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -223,6 +234,11 @@ pub(crate) fn ingest(store: &Store, source: &Path, keep: bool) -> Result<Ingeste
 /// `spec` is `name`, `name:latest`, `name:v3`, `name:3` or `name:<alias>`.
 /// Without a version the newest wins; an alias refers to the newest version
 /// that carries it.
+///
+/// # Errors
+///
+/// Fails when no artifact has that name, or the name has no such version or
+/// alias.
 pub fn select<'a>(records: &'a [ArtifactRecord], spec: &str) -> Result<&'a ArtifactRecord> {
     let (name, version) = match spec.rsplit_once(':') {
         Some((name, version)) if !name.is_empty() => (name, Some(version)),
@@ -258,7 +274,7 @@ pub fn select<'a>(records: &'a [ArtifactRecord], spec: &str) -> Result<&'a Artif
         Error::invalid(format!(
             "artifact '{name}' has no version '{}' (versions: v0..v{})",
             version.unwrap_or("latest"),
-            versions.last().map(|r| r.version).unwrap_or(0)
+            versions.last().map_or(0, |r| r.version)
         ))
     })
 }
@@ -277,6 +293,12 @@ fn safe_relative(path: &str) -> bool {
 /// when `dest` is an existing directory. A directory artifact is recreated
 /// below `dest`. Existing files are only replaced when `overwrite` is set.
 /// Returns the paths written.
+///
+/// # Errors
+///
+/// Fails when the record lists a path that would land outside `dest`, when a
+/// file is in the way and `overwrite` is not set, and when an object is
+/// missing from the store, cannot be copied, or no longer matches its hash.
 pub fn restore(
     store: &Store,
     record: &ArtifactRecord,
@@ -361,7 +383,7 @@ mod tests {
             size: 0,
             stored: true,
             files: Vec::new(),
-            aliases: aliases.iter().map(|s| s.to_string()).collect(),
+            aliases: aliases.iter().map(ToString::to_string).collect(),
             metadata: Value::Null,
         }
     }

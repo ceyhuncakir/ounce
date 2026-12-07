@@ -19,6 +19,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "ounce"
 path = "src/main.rs"
+# The library `ounce` documents itself under the same name; the binary has
+# nothing of its own to document.
+doc = false
 
 [dependencies]
 ounce.workspace = true
@@ -30,3 +33,6 @@ clap = { version = "4.6", features = ["derive", "wrap_help"] }
 clap_complete = "4.6"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
+
+[lints]
+workspace = true

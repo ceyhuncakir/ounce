@@ -58,7 +58,7 @@ pub(super) struct Track {
 }
 
 impl Track {
-    pub(super) fn new(line: &Line, view: &View, cols: usize, rows: usize) -> Track {
+    pub(super) fn new(line: &Line, view: &View, cols: usize, rows: usize) -> Self {
         let mut sum = vec![0.0f64; cols];
         let mut count = vec![0u64; cols];
         let mut span: Vec<Option<(f64, f64)>> = vec![None; cols];
@@ -97,7 +97,7 @@ impl Track {
             }
             previous = Some((col, here));
         }
-        Track { rows, mid, span }
+        Self { rows, mid, span }
     }
 
     /// The row a height falls into.
@@ -199,7 +199,7 @@ impl Track {
 /// One column of a box-drawing stroke that enters on the left at row `from`
 /// and leaves on the right at row `to`.
 fn box_cells(from: usize, to: usize) -> Vec<(usize, char)> {
-    use std::cmp::Ordering::*;
+    use std::cmp::Ordering::{Equal, Greater, Less};
     match to.cmp(&from) {
         Equal => vec![(from, '─')],
         // Down the screen: turn down, drop, turn right.
@@ -266,7 +266,7 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, look: Look, buf: &mu
         track: Track,
         stroke: Vec<Vec<(usize, char)>>,
     }
-    let mut solid: Vec<Drawn> = Vec::new();
+    let mut solid: Vec<Drawn<'_>> = Vec::new();
     // A stroke under a stroke is only clutter: faint lines are left to the
     // styles that can show them as a haze.
     for line in lines.iter().filter(|line| !line.faint && !line.scatter) {
@@ -372,7 +372,7 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, look: Look, buf: &mu
 
     // Markers last of all: where lines run together, the one on top would
     // otherwise hide whose the others are.
-    let marked: Vec<&Drawn> = solid.iter().filter(|d| d.line.marker.is_some()).collect();
+    let marked: Vec<&Drawn<'_>> = solid.iter().filter(|d| d.line.marker.is_some()).collect();
     for (nth, drawn) in marked.iter().enumerate() {
         let Some(marker) = drawn.line.marker else {
             continue;
@@ -394,6 +394,10 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, look: Look, buf: &mu
 mod tests {
     use super::*;
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "called with what was just computed"
+    )]
     fn column(cells: Vec<(usize, char)>) -> String {
         cells.iter().map(|(_, symbol)| symbol).collect()
     }
@@ -480,7 +484,7 @@ mod tests {
         );
         // A slow slide takes each step once, a little late: here after
         // three columns past the halfway point.
-        let slide: Vec<Option<f64>> = (0..=40).map(|i| Some(i as f64 / 10.0)).collect();
+        let slide: Vec<Option<f64>> = (0..=40).map(|i| Some(f64::from(i) / 10.0)).collect();
         let levels: Vec<usize> = track(&slide, 6).levels(1).into_iter().flatten().collect();
         assert!(levels.windows(2).all(|w| w[1] >= w[0]), "{levels:?}");
         assert_eq!(levels.iter().filter(|l| **l == 1).count(), 10);

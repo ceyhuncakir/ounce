@@ -49,7 +49,7 @@ pub fn artifacts(ctx: &mut Ctx<'_>, args: &ArtifactsArgs) -> Result<()> {
             Cell::painted(&record.kind, Paint::DIM),
             Cell::new(fmt::bytes(record.size)),
             Cell::new(fmt::count(record.files.len() as u64)),
-            Cell::new(record.s.map(fmt::count).unwrap_or_else(|| "-".into())),
+            Cell::new(record.s.map_or_else(|| "-".into(), fmt::count)),
             Cell::new(fmt::ago(ctx.now, record.t)),
             Cell::painted(record.aliases.join(","), Paint::CYAN),
             Cell::painted(&hash[..hash.len().min(12)], Paint::DIM),

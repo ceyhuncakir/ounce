@@ -1,5 +1,8 @@
 //! The `ounce` binary, run for real against stores on disk.
 
+// A helper that panics fails the test that called it, which is what is wanted.
+#![allow(clippy::unwrap_used)]
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -40,7 +43,7 @@ impl Output {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Fixture {
+    fn new(name: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -48,7 +51,7 @@ impl Fixture {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("cli-{name}-{}-{nanos:x}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        Fixture { dir }
+        Self { dir }
     }
 
     fn store_dir(&self) -> PathBuf {
@@ -626,7 +629,7 @@ fn the_style_changes_the_drawing_and_nothing_else() {
         .lines()
         .find(|l| l.trim_start().starts_with("train/loss"))
         .unwrap();
-    assert!(trend.ends_with('_') && trend.contains("'"), "{trend}");
+    assert!(trend.ends_with('_') && trend.contains('\''), "{trend}");
     let unicode = fixture.run(&["show", "alpha"]).ok();
     assert!(unicode.contains('▁') && unicode.contains('█'), "{unicode}");
     let weights = fixture.run(&["--style", "ascii", "weights", "alpha"]).ok();
@@ -1679,7 +1682,7 @@ fn a_run_being_written_shows_as_running_and_follow_keeps_up() {
     let fixture = Fixture::new("follow");
     let run = fixture.start("vision", "live", json!({}));
     for i in 0..3 {
-        run.log([("loss", i as f64)]);
+        run.log([("loss", f64::from(i))]);
     }
     run.event(Level::Info, "first");
     run.flush().unwrap();
@@ -1706,7 +1709,7 @@ fn a_run_being_written_shows_as_running_and_follow_keeps_up() {
 
     // Logged after the followers started.
     for i in 3..8 {
-        run.log([("loss", i as f64)]);
+        run.log([("loss", f64::from(i))]);
     }
     run.event(Level::Warn, "second");
     run.flush().unwrap();
@@ -1851,7 +1854,7 @@ fn a_reader_that_stops_early_is_not_an_error() {
     let fixture = Fixture::new("pipe");
     let run = fixture.start("vision", "long", json!({}));
     for i in 0..60_000 {
-        run.log([("train/loss", i as f64), ("train/acc", i as f64)]);
+        run.log([("train/loss", f64::from(i)), ("train/acc", f64::from(i))]);
     }
     run.finish().unwrap();
     // Like `ounce history --all | head -1`: megabytes of output, one line read.

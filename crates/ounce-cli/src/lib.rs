@@ -4,6 +4,15 @@
 //! nothing talks to a server. The same entry point serves the native binary
 //! and the `ounce` command installed with the Python package.
 
+// Drawing is arithmetic on screen cells: places are worked out as `f64`,
+// cast to cell counts and clamped to the plot. Those casts are the point,
+// and a float cast to an integer saturates rather than wraps.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+
 pub mod chart;
 pub mod cli;
 mod commands;
@@ -44,6 +53,19 @@ pub struct Ctx<'a> {
     pub link: Option<remote::Link>,
 }
 
+impl std::fmt::Debug for Ctx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `out` is whatever the caller handed over; it has nothing to show.
+        f.debug_struct("Ctx")
+            .field("look", &self.look)
+            .field("width", &self.width)
+            .field("now", &self.now)
+            .field("dir", &self.dir)
+            .field("interactive", &self.interactive)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Ctx<'_> {
     pub fn glyphs(&self) -> &'static Glyphs {
         self.look.glyphs()
@@ -56,6 +78,11 @@ impl Ctx<'_> {
 
     /// Before looking at a store again for news: if it is a copy of one on
     /// another machine, bring the copy up to date first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the other machine cannot be reached or the copy cannot be
+    /// written.
     pub fn refresh(&mut self) -> Result<()> {
         match &mut self.link {
             Some(link) => link.refresh(),
@@ -88,6 +115,11 @@ impl Ctx<'_> {
 
 /// Run one command. Output goes to `ctx.out`; the dashboard, which needs the
 /// real terminal, is the one exception.
+///
+/// # Errors
+///
+/// Fails with a message meant for the user: no store, no such run, a file
+/// that cannot be read, output that cannot be written.
 pub fn run(cli: &Cli, ctx: &mut Ctx<'_>) -> Result<()> {
     match &cli.command {
         Command::Ls(args) => commands::list::ls(ctx, args),
@@ -206,6 +238,11 @@ where
 /// Run a command with captured output, for tests and embedding. The
 /// environment is not consulted: the style is the default one unless
 /// `--style` says otherwise.
+///
+/// # Errors
+///
+/// Fails when the arguments do not parse, and whenever the command itself
+/// fails.
 pub fn run_captured(args: &[&str], width: usize, color: bool) -> Result<String> {
     let cli = Cli::try_parse_from(args)?;
     let mut out: Vec<u8> = Vec::new();

@@ -48,7 +48,9 @@ pub fn tag(ctx: &mut Ctx<'_>, args: &TagArgs) -> Result<()> {
 
 pub fn note(ctx: &mut Ctx<'_>, args: &NoteArgs) -> Result<()> {
     let run = ctx.own_store("set the notes")?.resolve(&args.run)?;
-    let meta = update_meta(&run.dir, |meta| meta.notes = args.text.trim().to_owned())?;
+    let meta = update_meta(&run.dir, |meta| {
+        args.text.trim().clone_into(&mut meta.notes);
+    })?;
     writeln!(
         ctx.out,
         "{}: {}",
@@ -68,7 +70,7 @@ pub fn rename(ctx: &mut Ctx<'_>, args: &RenameArgs) -> Result<()> {
         bail!("a run name must be visible text on one line");
     }
     let run = ctx.own_store("rename the run")?.resolve(&args.run)?;
-    update_meta(&run.dir, |meta| meta.name = name.to_owned())?;
+    update_meta(&run.dir, |meta| name.clone_into(&mut meta.name))?;
     writeln!(ctx.out, "{} is now {name}", run.meta.name)?;
     Ok(())
 }
@@ -112,9 +114,7 @@ pub fn rm(ctx: &mut Ctx<'_>, args: &RmArgs) -> Result<()> {
                 run.meta.id,
                 run.meta.name,
                 run.status_at(ctx.now),
-                run.last_step()
-                    .map(fmt::count)
-                    .unwrap_or_else(|| "0".into())
+                run.last_step().map_or_else(|| "0".into(), fmt::count)
             );
         }
         eprint!(
@@ -173,6 +173,10 @@ pub fn path(ctx: &mut Ctx<'_>, args: &PathArgs) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every command has the same signature, so that they can be dispatched alike"
+)]
 pub fn completions(ctx: &mut Ctx<'_>, args: &CompletionsArgs) -> Result<()> {
     clap_complete::generate(args.shell, &mut Cli::command(), "ounce", &mut ctx.out);
     Ok(())

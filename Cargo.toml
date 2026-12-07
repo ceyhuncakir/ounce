@@ -17,6 +17,51 @@ homepage = "https://github.com/ceyhuncakir/ounce"
 keywords = ["machine-learning", "experiment-tracking", "mlops", "cli", "tui"]
 categories = ["command-line-utilities", "science"]
 
+# One lint policy for every crate. `scripts/check.sh` and CI turn warnings
+# into errors, so everything switched on here has to stay clean.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+# Beyond pedantic: no panics hiding in library code, no unexplained `unsafe`,
+# no debugging left behind.
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+use_self = "warn"
+redundant_clone = "warn"
+or_fun_call = "warn"
+needless_pass_by_ref_mut = "warn"
+significant_drop_in_scrutinee = "warn"
+derive_partial_eq_without_eq = "warn"
+
+# Pedantic lints that would cost more here than they give.
+module_name_repetitions = "allow"
+# A getter whose result goes unused is a harmless typo, not a bug; the
+# builders, where it would be one, are marked on the type.
+must_use_candidate = "allow"
+# Steps, counts and byte sizes become `f64` to be drawn or averaged, and all
+# of them are far below 2^53.
+cast_precision_loss = "allow"
+# The comparisons with `==` are with values that were stored, not computed.
+float_cmp = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+items_after_statements = "allow"
+# A `match` on `Some` and `None` often reads better than `if let` and `else`.
+single_match_else = "allow"
+# The structs with many `bool`s are command-line flags.
+struct_excessive_bools = "allow"
+# `text += &format!(..)` reads better than `write!` with its result thrown
+# away, and none of it is on a hot path.
+format_push_string = "allow"
+
 [workspace.dependencies]
 ounce = { path = "crates/ounce", version = "0.1.1" }
 ounce-cli = { path = "crates/ounce-cli", version = "0.1.1" }

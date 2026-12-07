@@ -1,6 +1,6 @@
 //! Friendly run names such as `brisk-heron-12`.
 
-use crate::util::random_u64;
+use crate::util::{pick_by, random_u64};
 
 const ADJECTIVES: &[&str] = &[
     "amber", "ancient", "autumn", "bold", "brave", "bright", "brisk", "calm", "clever", "cosmic",
@@ -25,8 +25,8 @@ const NOUNS: &[&str] = &[
 /// A random two-word name followed by a running number.
 pub(crate) fn generate(number: usize) -> String {
     let x = random_u64();
-    let adjective = ADJECTIVES[(x % ADJECTIVES.len() as u64) as usize];
-    let noun = NOUNS[((x >> 32) % NOUNS.len() as u64) as usize];
+    let adjective = pick_by(ADJECTIVES, x);
+    let noun = pick_by(NOUNS, x >> 32);
     format!("{adjective}-{noun}-{number}")
 }
 

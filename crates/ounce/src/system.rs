@@ -2,13 +2,12 @@
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
 use crate::run::Msg;
-use crate::util::now;
+use crate::util::{StepCounter, now};
 
 /// Handle to the sampling thread. Dropping it asks the thread to stop.
 pub(crate) struct Sampler {
@@ -23,8 +22,8 @@ impl Sampler {
     pub(crate) fn spawn(
         interval: Duration,
         tx: SyncSender<Msg>,
-        last_step: Arc<AtomicI64>,
-    ) -> Option<Sampler> {
+        last_step: Arc<StepCounter>,
+    ) -> Option<Self> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         thread::Builder::new()
             .name("ounce-system".into())
@@ -44,7 +43,7 @@ impl Sampler {
                         continue;
                     }
                     let msg = Msg::System {
-                        step: last_step.load(Ordering::Relaxed).max(0) as u64,
+                        step: last_step.last().unwrap_or(0),
                         t: now(),
                         values,
                     };
@@ -57,7 +56,7 @@ impl Sampler {
                 }
             })
             .ok()?;
-        Some(Sampler { _stop: stop_tx })
+        Some(Self { _stop: stop_tx })
     }
 }
 
@@ -68,8 +67,8 @@ struct Probe {
 }
 
 impl Probe {
-    fn new() -> Probe {
-        Probe {
+    fn new() -> Self {
+        Self {
             #[cfg(feature = "system")]
             host: host::Host::new(),
             gpu: true,
@@ -105,8 +104,8 @@ mod host {
     }
 
     impl Host {
-        pub(super) fn new() -> Option<Host> {
-            let mut host = Host {
+        pub(super) fn new() -> Option<Self> {
+            let mut host = Self {
                 system: System::new().ok()?,
                 pid: sysinfo::get_current_pid().ok(),
             };
@@ -129,7 +128,7 @@ mod host {
 
         pub(super) fn sample(&mut self, values: &mut Vec<(String, f64)>) {
             self.refresh();
-            values.push(("cpu".into(), self.system.global_cpu_usage() as f64));
+            values.push(("cpu".into(), f64::from(self.system.global_cpu_usage())));
             let total = self.system.total_memory() as f64;
             let used = self.system.used_memory() as f64;
             if total > 0.0 {
@@ -138,7 +137,7 @@ mod host {
             }
             if let Some(process) = self.pid.and_then(|pid| self.system.process(pid)) {
                 // Percent of one core: a process using four cores reads 400.
-                values.push(("proc/cpu".into(), process.cpu_usage() as f64));
+                values.push(("proc/cpu".into(), f64::from(process.cpu_usage())));
                 values.push(("proc/rss_gb".into(), process.memory() as f64 / GB));
             }
         }

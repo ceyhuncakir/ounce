@@ -288,6 +288,10 @@ mod tests {
     use ounce::{RunMeta, Status, Summary};
     use serde_json::json;
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a `json!` literal reads best handed over whole"
+    )]
     fn run(name: &str, config: Value) -> RunInfo {
         let meta: RunMeta = serde_json::from_value(json!({
             "format": 1, "id": name, "name": name, "project": "p",
@@ -404,7 +408,7 @@ mod tests {
     fn spread_of_values() {
         let s = spread([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap();
         assert_eq!((s.mean, s.min, s.max, s.n), (5.0, 2.0, 9.0, 8));
-        assert!((s.std - 2.138089935).abs() < 1e-8);
+        assert!((s.std - 2.138_089_935).abs() < 1e-8);
         assert_eq!(mean_and_spread(&s, "±"), "5 ±2.138");
         assert_eq!(mean_and_spread(&s, "+-"), "5 +-2.138");
         let one = spread([3.5]).unwrap();
@@ -422,7 +426,7 @@ mod tests {
         let a = vec![(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)];
         let b = vec![(0.0, 3.0), (1.0, 4.0), (2.0, 5.0)];
         assert_eq!(
-            band(&[a.clone(), b.clone()]),
+            band(&[a.clone(), b]),
             [
                 (0.0, 2.0, 1.0, 3.0),
                 (1.0, 3.0, 2.0, 4.0),
@@ -462,7 +466,9 @@ mod tests {
     #[test]
     fn long_curves_are_looked_at_in_a_thousand_places() {
         let curve = |shift: f64| -> Vec<(f64, f64)> {
-            (0..100_000).map(|i| (i as f64, i as f64 + shift)).collect()
+            (0..100_000)
+                .map(|i| (f64::from(i), f64::from(i) + shift))
+                .collect()
         };
         let started = std::time::Instant::now();
         let points = band(&[curve(0.0), curve(10.0), curve(20.0)]);

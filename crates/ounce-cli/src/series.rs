@@ -247,7 +247,9 @@ mod tests {
     #[test]
     fn one_metric_against_another() {
         // The loss at every step; the epoch logged at the start of each.
-        let loss: Vec<(f64, f64)> = (0..6).map(|s| (s as f64, 10.0 - s as f64)).collect();
+        let loss: Vec<(f64, f64)> = (0..6)
+            .map(|s| (f64::from(s), 10.0 - f64::from(s)))
+            .collect();
         let epoch = series(&[0, 2, 4], &[0.0; 3], &[1.0, 2.0, 3.0]);
         assert_eq!(
             against(&loss, &epoch),
@@ -279,7 +281,9 @@ mod tests {
 
     #[test]
     fn a_window_reaches_exactly_to_its_edges() {
-        let line: Vec<(f64, f64)> = (0..=10).map(|i| (i as f64 * 10.0, i as f64)).collect();
+        let line: Vec<(f64, f64)> = (0..=10)
+            .map(|i| (f64::from(i) * 10.0, f64::from(i)))
+            .collect();
         assert_eq!(
             window(&line, 25.0, 55.0),
             [
@@ -365,7 +369,7 @@ mod tests {
     fn selection_prefers_exact_names_then_substrings() {
         let names = ["loss", "train/loss", "val/loss", "val/acc", "lr"];
         let pick = |patterns: &[&str]| {
-            let owned: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            let owned: Vec<String> = patterns.iter().map(ToString::to_string).collect();
             select(&names, &owned)
         };
         assert_eq!(pick(&[]), names);

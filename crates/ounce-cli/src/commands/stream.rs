@@ -45,8 +45,8 @@ struct Selector {
 }
 
 impl Selector {
-    fn new(patterns: &[String]) -> Selector {
-        Selector {
+    fn new(patterns: &[String]) -> Self {
+        Self {
             patterns: patterns.to_vec(),
             seen: Vec::new(),
             chosen: Vec::new(),
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn exact_values_survive_a_round_trip_through_text() {
-        for v in [0.1, 1.0 / 3.0, 1e-300, 1.5e300, -2.5, 12345678.9, 0.0] {
+        for v in [0.1, 1.0 / 3.0, 1e-300, 1.5e300, -2.5, 12_345_678.9, 0.0] {
             assert_eq!(exact(v).parse::<f64>().unwrap(), v, "{}", exact(v));
         }
         assert_eq!(exact(3.0), "3");

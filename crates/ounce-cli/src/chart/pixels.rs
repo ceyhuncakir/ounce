@@ -30,24 +30,24 @@ impl Grid {
     /// Points per cell, down.
     fn per_row(self) -> usize {
         match self {
-            Grid::Braille => 4,
-            Grid::Blocks => 3,
+            Self::Braille => 4,
+            Self::Blocks => 3,
         }
     }
 
     /// The character showing a set of points, given as bits.
     fn symbol(self, bits: u8) -> char {
         match self {
-            Grid::Braille => char::from_u32(0x2800 + bits as u32).unwrap_or(' '),
-            Grid::Blocks => sextant(bits),
+            Self::Braille => char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' '),
+            Self::Blocks => sextant(bits),
         }
     }
 
     /// The bit of the point in row `y` and column `x` of a cell.
     fn bit(self, x: usize, y: usize) -> u8 {
         match self {
-            Grid::Braille => DOTS[y][x],
-            Grid::Blocks => BLOCKS[y][x],
+            Self::Braille => DOTS[y][x],
+            Self::Blocks => BLOCKS[y][x],
         }
     }
 }
@@ -68,7 +68,7 @@ fn sextant(bits: u8) -> char {
         0b11_11_11 => '█',
         bits => {
             let skipped = u32::from(bits > 0b01_01_01) + u32::from(bits > 0b10_10_10);
-            char::from_u32(0x1FB00 + bits as u32 - 1 - skipped).unwrap_or(' ')
+            char::from_u32(0x1FB00 + u32::from(bits) - 1 - skipped).unwrap_or(' ')
         }
     }
 }
@@ -84,8 +84,8 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(cols: usize, rows: usize, grid: Grid) -> Canvas {
-        Canvas {
+    fn new(cols: usize, rows: usize, grid: Grid) -> Self {
+        Self {
             cols,
             rows,
             grid,
@@ -136,15 +136,15 @@ pub(super) fn draw(
     buf: &mut Buffer,
 ) {
     let mut canvas = Canvas::new(plot.width as usize, plot.height as usize, grid);
-    let dots_x = plot.width as f64 * 2.0 - 1.0;
+    let dots_x = f64::from(plot.width) * 2.0 - 1.0;
     // Heights are measured from the centre of the top row to the centre of
     // the bottom row, as the axis labels are. A cell's centre is the middle
     // of its points: between the second and third of four dots, on the
     // second of three blocks.
     let each = grid.per_row() as f64;
-    let last_dot = plot.height as f64 * each - 1.0;
+    let last_dot = f64::from(plot.height) * each - 1.0;
     let dot_row = |down: f64| {
-        ((each - 1.0) / 2.0 + down * each * (plot.height as f64 - 1.0))
+        ((each - 1.0) / 2.0 + down * each * (f64::from(plot.height) - 1.0))
             .round()
             .clamp(0.0, last_dot) as i64
     };
@@ -244,7 +244,7 @@ pub(super) fn draw(
             if !(-1e-9..=1.0 + 1e-9).contains(&across) || !(-0.5..=1.5).contains(&down) {
                 continue;
             }
-            let col = (across * (plot.width as f64 - 1.0)).round().max(0.0) as u16;
+            let col = (across * (f64::from(plot.width) - 1.0)).round().max(0.0) as u16;
             let row = (dot_row(down) / grid.per_row() as i64) as u16;
             *spots
                 .entry((col.min(plot.width - 1), row.min(plot.height - 1)))

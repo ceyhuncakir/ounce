@@ -6,19 +6,31 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub enum Error {
     /// A filesystem operation failed.
-    Io { path: PathBuf, source: io::Error },
+    Io {
+        /// The file or directory involved.
+        path: PathBuf,
+        /// What the operating system said.
+        source: io::Error,
+    },
     /// A file exists but does not hold what was expected.
     Json {
+        /// The file that could not be understood.
         path: PathBuf,
+        /// Where parsing stopped, and why.
         source: serde_json::Error,
     },
     /// No store was found from the given directory upwards.
-    NoStore { searched: PathBuf },
+    NoStore {
+        /// The directory the search started from.
+        searched: PathBuf,
+    },
     /// A run reference matched nothing.
     RunNotFound(String),
     /// A run reference matched more than one run.
     AmbiguousRun {
+        /// The reference as it was given.
         reference: String,
+        /// The runs it could mean.
         candidates: Vec<String>,
     },
     /// An argument or a state that the caller can fix.
@@ -27,43 +39,44 @@ pub enum Error {
     Background(String),
 }
 
+/// A result whose error is an ounce [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub(crate) fn io(path: impl AsRef<Path>, source: io::Error) -> Self {
-        Error::Io {
+        Self::Io {
             path: path.as_ref().to_path_buf(),
             source,
         }
     }
 
     pub(crate) fn json(path: impl AsRef<Path>, source: serde_json::Error) -> Self {
-        Error::Json {
+        Self::Json {
             path: path.as_ref().to_path_buf(),
             source,
         }
     }
 
     pub(crate) fn invalid(msg: impl Into<String>) -> Self {
-        Error::Invalid(msg.into())
+        Self::Invalid(msg.into())
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Error::Json { path, source } => {
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Json { path, source } => {
                 write!(f, "{}: not valid ounce data ({source})", path.display())
             }
-            Error::NoStore { searched } => write!(
+            Self::NoStore { searched } => write!(
                 f,
                 "no ounce store found in {} or any parent directory (runs create one on first use, \
                  or point OUNCE_DIR / --dir at an existing store)",
                 searched.display()
             ),
-            Error::RunNotFound(reference) => write!(f, "no run matches '{reference}'"),
-            Error::AmbiguousRun {
+            Self::RunNotFound(reference) => write!(f, "no run matches '{reference}'"),
+            Self::AmbiguousRun {
                 reference,
                 candidates,
             } => write!(
@@ -72,8 +85,8 @@ impl fmt::Display for Error {
                 candidates.len(),
                 candidates.join(", ")
             ),
-            Error::Invalid(msg) => f.write_str(msg),
-            Error::Background(msg) => write!(f, "background writer failed: {msg}"),
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::Background(msg) => write!(f, "background writer failed: {msg}"),
         }
     }
 }
@@ -81,8 +94,8 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io { source, .. } => Some(source),
-            Error::Json { source, .. } => Some(source),
+            Self::Io { source, .. } => Some(source),
+            Self::Json { source, .. } => Some(source),
             _ => None,
         }
     }

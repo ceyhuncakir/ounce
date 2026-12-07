@@ -31,32 +31,33 @@ impl Look {
     /// Whether curves are drawn on a grid finer than the cells, which can
     /// show the spread of noisy data and a faint line under a solid one.
     pub fn is_fine(self) -> bool {
-        matches!(self, Look::Blocks | Look::Braille)
+        matches!(self, Self::Blocks | Self::Braille)
     }
 
-    pub const ALL: [Look; 4] = [Look::Blocks, Look::Line, Look::Braille, Look::Ascii];
+    pub const ALL: [Self; 4] = [Self::Blocks, Self::Line, Self::Braille, Self::Ascii];
 
     pub fn name(self) -> &'static str {
         match self {
-            Look::Blocks => "blocks",
-            Look::Line => "line",
-            Look::Braille => "braille",
-            Look::Ascii => "ascii",
+            Self::Blocks => "blocks",
+            Self::Line => "line",
+            Self::Braille => "braille",
+            Self::Ascii => "ascii",
         }
     }
 
     /// The style after this one, for the key that cycles through them.
-    pub fn next(self) -> Look {
-        let at = Look::ALL.iter().position(|l| *l == self).unwrap_or(0);
-        Look::ALL[(at + 1) % Look::ALL.len()]
+    #[must_use]
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|l| *l == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
     }
 
     pub fn glyphs(self) -> &'static Glyphs {
         match self {
-            Look::Blocks => &BLOCKS,
-            Look::Line => &LINE,
-            Look::Braille => &BRAILLE,
-            Look::Ascii => &ASCII,
+            Self::Blocks => &BLOCKS,
+            Self::Line => &LINE,
+            Self::Braille => &BRAILLE,
+            Self::Ascii => &ASCII,
         }
     }
 
@@ -65,10 +66,14 @@ impl Look {
     /// the terminal cannot show the default, and `blocks` otherwise.
     ///
     /// `var` reads an environment variable.
-    pub fn detect(var: impl Fn(&str) -> Option<String>) -> Result<Look, String> {
+    ///
+    /// # Errors
+    ///
+    /// Fails, with a message for the user, when `$OUNCE_STYLE` names no style.
+    pub fn detect(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         if let Some(wanted) = var(ENV_STYLE).filter(|v| !v.trim().is_empty()) {
             let wanted = wanted.trim().to_ascii_lowercase();
-            return Look::ALL
+            return Self::ALL
                 .into_iter()
                 .find(|look| look.name() == wanted)
                 .ok_or_else(|| {
@@ -78,7 +83,7 @@ impl Look {
         // The Linux console's fonts have little beyond ASCII and a few
         // straight lines.
         if var("TERM").is_some_and(|term| term == "linux" || term == "dumb") {
-            return Ok(Look::Ascii);
+            return Ok(Self::Ascii);
         }
         // The first of these that is set decides the character set.
         let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -87,15 +92,15 @@ impl Look {
         if let Some(locale) = locale {
             let locale = locale.to_ascii_lowercase();
             if !locale.contains("utf-8") && !locale.contains("utf8") {
-                return Ok(Look::Ascii);
+                return Ok(Self::Ascii);
             }
         }
         // The block characters date from 2020, and macOS's own Terminal
         // draws only what its fonts have. Braille they do have.
         if var("TERM_PROGRAM").is_some_and(|program| program == "Apple_Terminal") {
-            return Ok(Look::Braille);
+            return Ok(Self::Braille);
         }
-        Ok(Look::default())
+        Ok(Self::default())
     }
 }
 

@@ -143,7 +143,7 @@ pub fn reproduce(ctx: &mut Ctx<'_>, args: &ReproduceArgs) -> Result<()> {
     }
 
     // The command.
-    let git_root = meta.git.as_ref().map(|g| g.root.as_str()).unwrap_or("");
+    let git_root = meta.git.as_ref().map_or("", |g| g.root.as_str());
     if !meta.cwd.is_empty() && meta.cwd != git_root {
         lines.push(format!(
             "cd {}  {}",

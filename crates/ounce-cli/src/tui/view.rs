@@ -63,7 +63,7 @@ fn hint(buf: &mut Buffer, area: Rect, lines: &[&str]) {
     }
 }
 
-pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
+pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     let buf = frame.buffer_mut();
     if area.width < 40 || area.height < 10 {
@@ -123,10 +123,11 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
         // A copy of a store on another machine: say whose, and how fresh.
         Some(mirror) => {
             left.push(Span::styled(format!(" {}", mirror.source), DIM));
-            let problem = app
-                .sync_problem
-                .as_ref()
-                .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            let problem = app.sync_problem.as_ref().and_then(|p| {
+                p.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
             match problem {
                 Some(problem) => left.push(Span::styled(
                     format!("{sep}sync failed: {problem}"),
@@ -219,8 +220,7 @@ fn draw_runs(buf: &mut Buffer, area: Rect, app: &mut App) {
         let pad = name_width.saturating_sub(style::width(&name));
         let step = run
             .last_step()
-            .map(|s| fmt::compact(s as f64))
-            .unwrap_or_else(|| "-".into());
+            .map_or_else(|| "-".into(), |s| fmt::compact(s as f64));
         let is_cursor = index == app.cursor;
         let name_style = match (is_cursor, status) {
             (true, _) => BOLD,
@@ -287,9 +287,10 @@ fn draw_main(buf: &mut Buffer, area: Rect, app: &mut App) {
                         "{}{sep}{}{sep}{}{} ",
                         status,
                         fmt::duration(run.runtime_at(app.now)),
-                        run.last_step()
-                            .map(|s| format!("step {}", fmt::count(s)))
-                            .unwrap_or_else(|| "no steps".into()),
+                        run.last_step().map_or_else(
+                            || "no steps".into(),
+                            |s| format!("step {}", fmt::count(s))
+                        ),
                         // How far along, and how long still, when known.
                         match (run.progress(), run.eta_at(app.now)) {
                             (Some(share), Some(left)) => format!(
@@ -459,7 +460,7 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
     };
 
     let sep = app.look.glyphs().sep;
-    let mut notes: Vec<Span> = vec![Span::raw(" ")];
+    let mut notes: Vec<Span<'_>> = vec![Span::raw(" ")];
     let mut note = |text: String, style: Style| {
         if notes.len() > 1 {
             notes.push(Span::styled(sep, DIM));
@@ -660,13 +661,13 @@ fn draw_panel(
     let cursor = app.pointer.filter(|_| zoomed && joined);
     for one in &shown {
         let (raw, smooth) = (cut(&one.raw), cut(&one.smooth));
-        if !joined {
-            lines.push(chart::Line::new(one.color, smooth.clone()).scattered());
-        } else {
+        if joined {
             if weight > 0.0 {
                 lines.push(chart::Line::new(one.color, raw.clone()).faint());
             }
             lines.push(chart::Line::new(one.color, smooth.clone()));
+        } else {
+            lines.push(chart::Line::new(one.color, smooth.clone()).scattered());
         }
         let value_style = if one.last.is_finite() {
             Style::new().fg(one.color)
@@ -1085,7 +1086,7 @@ fn overview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         // Whether each row ends in a trend, which is drawn in colour.
         let mut drawn: Vec<bool> = Vec::new();
         for (name, m) in &run.summary.metrics {
-            let number = |v: Option<f64>| v.map(fmt::num).unwrap_or_else(|| "-".into());
+            let number = |v: Option<f64>| v.map_or_else(|| "-".into(), fmt::num);
             let trend = scalars
                 .and_then(|s| s.get(name))
                 .map(|s| sparkline(&s.values, 20, glyphs))
@@ -1196,7 +1197,7 @@ fn artifact_lines(app: &App) -> Vec<Line<'static>> {
             Cell::new(&record.kind),
             Cell::new(fmt::bytes(record.size)),
             Cell::new(fmt::count(record.files.len() as u64)),
-            Cell::new(record.s.map(fmt::count).unwrap_or_else(|| "-".into())),
+            Cell::new(record.s.map_or_else(|| "-".into(), fmt::count)),
             Cell::new(fmt::ago(app.now, record.t)),
             Cell::new(record.aliases.join(",")),
             Cell::new(if record.stored { "" } else { "reference only" }),
@@ -1393,7 +1394,7 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
     if lo < 0.0 && hi > 0.0 && map.height >= 5 {
         // Mark where zero is: for weights and gradients that is the centre
         // of interest.
-        let row = ((hi / (hi - lo)) * (map.height as f64 - 1.0)).round() as u16;
+        let row = ((hi / (hi - lo)) * (f64::from(map.height) - 1.0)).round() as u16;
         if row > 0 && row < map.height - 1 {
             buf.set_string(label_x("0"), map.y + row, "0", DIM);
         }
@@ -1591,7 +1592,7 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
         .border_style(Style::new().fg(Color::Cyan));
     let inner = block.inner(popup);
     block.render(popup, buf);
-    let lines: Vec<Line> = keys
+    let lines: Vec<Line<'_>> = keys
         .iter()
         .map(|(key, action)| {
             Line::from(vec![

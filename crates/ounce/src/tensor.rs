@@ -17,8 +17,11 @@ pub const DEFAULT_BINS: usize = 64;
 pub struct TensorStats {
     /// Number of elements.
     pub n: u64,
+    /// Smallest finite value.
     pub min: Num,
+    /// Largest finite value.
     pub max: Num,
+    /// Mean of the finite values.
     pub mean: Num,
     /// Population standard deviation.
     pub std: Num,
@@ -26,48 +29,65 @@ pub struct TensorStats {
     pub norm: Num,
     /// Elements that are exactly zero.
     pub zeros: u64,
+    /// Elements that are NaN.
     pub nan: u64,
+    /// Elements that are infinite.
     pub inf: u64,
+    /// Histogram of the finite values.
     pub hist: Histogram,
 }
 
 /// Element type of a raw little-endian buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dtype {
+    /// 32-bit floats.
     F32,
+    /// 64-bit floats.
     F64,
 }
 
 impl Dtype {
-    pub fn parse(s: &str) -> Result<Dtype> {
+    /// Read a dtype name: `float32`, `f32` or `<f4`, and likewise for 64 bits.
+    ///
+    /// # Errors
+    ///
+    /// Fails for any other name.
+    pub fn parse(s: &str) -> Result<Self> {
         match s {
-            "f32" | "float32" | "<f4" => Ok(Dtype::F32),
-            "f64" | "float64" | "<f8" => Ok(Dtype::F64),
+            "f32" | "float32" | "<f4" => Ok(Self::F32),
+            "f64" | "float64" | "<f8" => Ok(Self::F64),
             other => Err(Error::invalid(format!(
                 "unsupported dtype '{other}' (expected float32 or float64)"
             ))),
         }
     }
 
+    /// Bytes per element.
     pub fn size(self) -> usize {
         match self {
-            Dtype::F32 => 4,
-            Dtype::F64 => 8,
+            Self::F32 => 4,
+            Self::F64 => 8,
         }
     }
 }
 
 impl TensorStats {
-    pub fn from_f32(data: &[f32], bins: usize) -> TensorStats {
-        compute(|| data.iter().map(|&v| v as f64), bins)
+    /// Statistics of 32-bit floats, with a histogram of `bins` bins.
+    pub fn from_f32(data: &[f32], bins: usize) -> Self {
+        compute(|| data.iter().map(|&v| f64::from(v)), bins)
     }
 
-    pub fn from_f64(data: &[f64], bins: usize) -> TensorStats {
+    /// Statistics of 64-bit floats, with a histogram of `bins` bins.
+    pub fn from_f64(data: &[f64], bins: usize) -> Self {
         compute(|| data.iter().copied(), bins)
     }
 
     /// Statistics of a little-endian buffer, which need not be aligned.
-    pub fn from_le_bytes(bytes: &[u8], dtype: Dtype, bins: usize) -> Result<TensorStats> {
+    ///
+    /// # Errors
+    ///
+    /// Fails when the buffer's length is not a whole number of elements.
+    pub fn from_le_bytes(bytes: &[u8], dtype: Dtype, bins: usize) -> Result<Self> {
         if !bytes.len().is_multiple_of(dtype.size()) {
             return Err(Error::invalid(format!(
                 "buffer of {} bytes is not a whole number of {}-byte elements",
@@ -79,7 +99,7 @@ impl TensorStats {
             Dtype::F32 => compute(
                 || {
                     let (chunks, _) = bytes.as_chunks::<4>();
-                    chunks.iter().map(|c| f32::from_le_bytes(*c) as f64)
+                    chunks.iter().map(|c| f64::from(f32::from_le_bytes(*c)))
                 },
                 bins,
             ),
@@ -153,6 +173,11 @@ where
         let top = bins - 1;
         for v in values() {
             if v.is_finite() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a float cast to an integer saturates; the value is not below zero"
+                )]
                 let bin = (((v - min) * scale) as usize).min(top);
                 counts[bin] += 1;
             }
@@ -192,7 +217,12 @@ impl Histogram {
         }
         let (src_lo, src_hi) = (self.lo.0, self.hi.0);
         let out_width = (hi - lo) / bins as f64;
-        let place = |x: f64| (((x - lo) / out_width) as isize).clamp(0, bins as isize - 1) as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a float cast to an integer saturates: below zero becomes bin 0"
+        )]
+        let place = |x: f64| (((x - lo) / out_width) as usize).min(bins - 1);
         if src_hi.partial_cmp(&src_lo) != Some(std::cmp::Ordering::Greater) {
             // A degenerate source range holds all its mass at one point.
             let total: u64 = self.counts.iter().sum();
@@ -218,6 +248,7 @@ impl Histogram {
         out
     }
 
+    /// How many values the histogram holds.
     pub fn total(&self) -> u64 {
         self.counts.iter().sum()
     }
@@ -285,7 +316,7 @@ mod tests {
         assert_eq!(from_bytes, TensorStats::from_f32(&data, 16));
         assert_eq!(from_bytes.hist.total(), 1000);
 
-        let doubles: Vec<f64> = data.iter().map(|&v| v as f64).collect();
+        let doubles: Vec<f64> = data.iter().map(|&v| f64::from(v)).collect();
         let mut bytes = Vec::new();
         for v in &doubles {
             bytes.extend_from_slice(&v.to_le_bytes());
@@ -322,6 +353,10 @@ mod tests {
             counts: vec![0, 5, 0],
         };
         assert_eq!(spike.rebin(0.0, 2.0, 4), vec![0.0, 0.0, 5.0, 0.0]);
+        // Right on the edges of the range, it lands in the first or the
+        // last bin, not beyond them.
+        assert_eq!(spike.rebin(0.0, 1.0, 4), vec![0.0, 0.0, 0.0, 5.0]);
+        assert_eq!(spike.rebin(1.0, 2.0, 4), vec![5.0, 0.0, 0.0, 0.0]);
         // Nonsense targets give an empty result instead of a panic.
         assert_eq!(h.rebin(1.0, 1.0, 3), vec![0.0; 3]);
         assert!(h.rebin(f64::NAN, 1.0, 3).iter().all(|&v| v == 0.0));

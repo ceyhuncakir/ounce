@@ -85,7 +85,11 @@ fn slug(spec: &str) -> String {
 impl Remote {
     /// Understand `host:path`, `user@host:path` or a plain path. The path
     /// may name the `.ounce` directory or the directory around it.
-    pub fn parse(spec: &str, cache: &Path) -> Result<Remote> {
+    ///
+    /// # Errors
+    ///
+    /// Fails when nothing is given, or a colon has no host in front of it.
+    pub fn parse(spec: &str, cache: &Path) -> Result<Self> {
         let spec = spec.trim();
         if spec.is_empty() {
             bail!("a remote store is written host:path, or as a path");
@@ -116,7 +120,7 @@ impl Remote {
             Some(host) => format!("{host}:{path}"),
             None => path.clone(),
         };
-        Ok(Remote {
+        Ok(Self {
             spec: spec.to_owned(),
             host,
             mirror: cache.join("remotes").join(slug(&canonical)),
@@ -211,6 +215,11 @@ impl Remote {
     }
 
     /// Bring the local copy up to date.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `rsync` is missing, the other machine cannot be reached,
+    /// there is no store at that path, or the copy cannot be written.
     pub fn sync(&self, options: SyncOptions) -> Result<Store> {
         let runs = self.mirror.join("runs");
         fs::create_dir_all(&runs).with_context(|| format!("cannot create {}", runs.display()))?;
@@ -247,7 +256,7 @@ impl Remote {
         // What is left of a deleted run is its data files, which the second
         // pass was told not to touch.
         if let Ok(entries) = fs::read_dir(self.mirror.join("runs")) {
-            for entry in entries.filter_map(|e| e.ok()) {
+            for entry in entries.filter_map(std::result::Result::ok) {
                 let dir = entry.path();
                 if dir.is_dir() && !dir.join("meta.json").exists() {
                     let _ = fs::remove_dir_all(&dir);
@@ -272,6 +281,11 @@ impl Remote {
 
     /// Put a small file into a run's directory over there: the one thing
     /// ever written to the original, for `ounce stop`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be staged locally or `rsync` cannot deliver
+    /// it.
     pub fn send_to_run(&self, run_id: &str, name: &str, bytes: &[u8]) -> Result<()> {
         let staging = self
             .mirror
@@ -301,14 +315,18 @@ impl Link {
     /// How long a sync is taken to be fresh enough.
     const FRESH: std::time::Duration = std::time::Duration::from_secs(2);
 
-    pub fn new(remote: Remote) -> Link {
-        Link {
+    pub fn new(remote: Remote) -> Self {
+        Self {
             remote,
             last: Instant::now(),
         }
     }
 
     /// Sync again, unless that was done a moment ago.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Remote::sync`] does.
     pub fn refresh(&mut self) -> Result<()> {
         if self.last.elapsed() >= Self::FRESH {
             self.remote.sync(SyncOptions::default())?;

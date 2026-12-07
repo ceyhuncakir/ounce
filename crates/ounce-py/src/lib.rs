@@ -22,6 +22,10 @@ create_exception!(
     "Raised when a run cannot be created, found or written."
 );
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used with `map_err`, which hands the error over"
+)]
 fn to_py_err(error: ounce::Error) -> PyErr {
     match &error {
         ounce::Error::Invalid(_) => PyValueError::new_err(error.to_string()),
@@ -107,8 +111,7 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
     value
         .get_type()
         .name()
-        .map(|name| name.to_string())
-        .unwrap_or_else(|_| "an object".to_owned())
+        .map_or_else(|_| "an object".to_owned(), |name| name.to_string())
 }
 
 /// A run being recorded. Created by `ounce.init`; use the wrapper it returns.
@@ -158,7 +161,7 @@ impl PyRun {
         flush_interval: f64,
         total_steps: Option<u64>,
         code_dir: Option<PathBuf>,
-    ) -> PyResult<PyRun> {
+    ) -> PyResult<Self> {
         let config = json_object(config, "config")?;
         let env = json_object(env, "env")?;
         if !flush_interval.is_finite() || flush_interval <= 0.0 {
@@ -213,7 +216,7 @@ impl PyRun {
             init = init.env(key, value);
         }
         let run = py.detach(|| init.start()).map_err(to_py_err)?;
-        Ok(PyRun { run })
+        Ok(Self { run })
     }
 
     #[getter]
@@ -295,7 +298,11 @@ impl PyRun {
 
     /// Attach a file or directory. Returns the artifact record as JSON.
     #[pyo3(signature = (path, name = None, kind = "file", aliases = Vec::new(), metadata = None, copy = true, step = None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value,
+        reason = "the arguments mirror the Python signature, and PyO3 extracts them by value"
+    )]
     fn log_artifact(
         &self,
         py: Python<'_>,

@@ -73,24 +73,29 @@ pub struct Mirror {
 /// What [`Store::gc`] removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcReport {
+    /// Files deleted.
     pub objects: u64,
+    /// Bytes freed.
     pub bytes: u64,
 }
 
 impl Store {
     /// A store rooted at `root`, whether or not anything exists there yet.
-    pub fn at(root: impl Into<PathBuf>) -> Store {
-        Store { root: root.into() }
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
     }
 
+    /// The store's directory.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Where the runs are, one directory each.
     pub fn runs_dir(&self) -> PathBuf {
         self.root.join("runs")
     }
 
+    /// Where artifact contents are kept.
     pub fn objects_dir(&self) -> PathBuf {
         self.root.join("objects")
     }
@@ -101,6 +106,7 @@ impl Store {
         self.objects_dir().join(prefix).join(sha256)
     }
 
+    /// Whether a store has been created here.
     pub fn exists(&self) -> bool {
         self.runs_dir().is_dir()
     }
@@ -112,6 +118,10 @@ impl Store {
     }
 
     /// Mark this store as a copy, or record a fresh sync.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the marker cannot be written.
     pub fn set_mirror(&self, mirror: &Mirror) -> Result<()> {
         let path = self.root.join(MIRROR_FILE);
         let bytes = serde_json::to_vec(mirror).map_err(|e| Error::json(&path, e))?;
@@ -119,8 +129,12 @@ impl Store {
     }
 
     /// Create the directories of a store if they are missing.
-    pub fn create(root: impl Into<PathBuf>) -> Result<Store> {
-        let store = Store::at(root);
+    ///
+    /// # Errors
+    ///
+    /// Fails when a directory cannot be created.
+    pub fn create(root: impl Into<PathBuf>) -> Result<Self> {
+        let store = Self::at(root);
         for dir in [store.runs_dir(), store.objects_dir()] {
             fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
         }
@@ -137,18 +151,24 @@ impl Store {
     }
 
     /// The nearest `.ounce` directory in `start` or one of its parents.
-    pub fn find_from(start: &Path) -> Option<Store> {
+    pub fn find_from(start: &Path) -> Option<Self> {
         start
             .ancestors()
-            .map(|dir| Store::at(dir.join(STORE_DIR)))
-            .find(Store::exists)
+            .map(|dir| Self::at(dir.join(STORE_DIR)))
+            .find(Self::exists)
     }
 
     /// Locate an existing store for reading: `explicit`, else `$OUNCE_DIR`,
     /// else the nearest `.ounce` above the working directory.
-    pub fn find(explicit: Option<&Path>) -> Result<Store> {
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::NoStore`] when there is none, and with
+    /// [`Error::Invalid`] when the directory given, or named by `$OUNCE_DIR`,
+    /// is not a store.
+    pub fn find(explicit: Option<&Path>) -> Result<Self> {
         if let Some(dir) = explicit.map(Path::to_path_buf).or_else(env_dir) {
-            let store = Store::at(&dir);
+            let store = Self::at(&dir);
             return if store.exists() {
                 Ok(store)
             } else {
@@ -159,24 +179,33 @@ impl Store {
             };
         }
         let cwd = std::env::current_dir().map_err(|e| Error::io(".", e))?;
-        Store::find_from(&cwd).ok_or(Error::NoStore { searched: cwd })
+        Self::find_from(&cwd).ok_or(Error::NoStore { searched: cwd })
     }
 
     /// Locate the store a new run should go to, creating it when needed:
     /// `explicit`, else `$OUNCE_DIR`, else the nearest existing `.ounce`
     /// above the working directory, else a new `.ounce` right here.
-    pub fn find_or_create(explicit: Option<&Path>) -> Result<Store> {
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store cannot be created.
+    pub fn find_or_create(explicit: Option<&Path>) -> Result<Self> {
         if let Some(dir) = explicit.map(Path::to_path_buf).or_else(env_dir) {
-            return Store::create(dir);
+            return Self::create(dir);
         }
         let cwd = std::env::current_dir().map_err(|e| Error::io(".", e))?;
-        match Store::find_from(&cwd) {
-            Some(store) => Store::create(store.root),
-            None => Store::create(cwd.join(STORE_DIR)),
+        match Self::find_from(&cwd) {
+            Some(store) => Self::create(store.root),
+            None => Self::create(cwd.join(STORE_DIR)),
         }
     }
 
     /// Every readable run, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the runs directory cannot be listed. A run whose metadata
+    /// cannot be read is left out, not reported.
     pub fn runs(&self) -> Result<Vec<RunInfo>> {
         let dir = self.runs_dir();
         let entries = match fs::read_dir(&dir) {
@@ -186,7 +215,7 @@ impl Store {
         };
         let as_of = self.mirror().map(|m| m.synced);
         let mut runs: Vec<RunInfo> = entries
-            .filter_map(|entry| entry.ok())
+            .filter_map(std::result::Result::ok)
             .map(|entry| entry.path())
             // A directory without readable metadata is a run being created
             // this instant, or debris; either way not something to list.
@@ -204,12 +233,17 @@ impl Store {
 
     /// Number of run directories, without reading them.
     pub(crate) fn run_count(&self) -> usize {
-        fs::read_dir(self.runs_dir())
-            .map(|entries| entries.filter_map(|e| e.ok()).count())
-            .unwrap_or(0)
+        fs::read_dir(self.runs_dir()).map_or(0, |entries| {
+            entries.filter_map(std::result::Result::ok).count()
+        })
     }
 
     /// The run with exactly this id.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::RunNotFound`] when there is no such run, and when
+    /// the run's files cannot be read.
     pub fn run(&self, id: &str) -> Result<RunInfo> {
         if !valid_ident(id) {
             return Err(Error::RunNotFound(id.to_owned()));
@@ -226,6 +260,11 @@ impl Store {
     }
 
     /// Find one run by a human-friendly reference. See [`pick`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::RunNotFound`] when nothing matches and with
+    /// [`Error::AmbiguousRun`] when several runs do.
     pub fn resolve(&self, reference: &str) -> Result<RunInfo> {
         let mut runs = self.runs()?;
         let index = pick(&runs, reference)?;
@@ -233,6 +272,10 @@ impl Store {
     }
 
     /// Delete a run's directory. Artifact contents stay until [`Store::gc`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no such run, or its directory cannot be deleted.
     pub fn remove(&self, id: &str) -> Result<()> {
         let run = self.run(id)?;
         fs::remove_dir_all(&run.dir).map_err(|e| Error::io(&run.dir, e))
@@ -242,6 +285,11 @@ impl Store {
     ///
     /// Objects younger than `grace` are kept: a run may be in the middle of
     /// attaching them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the runs or the objects cannot be read, or an object cannot
+    /// be deleted.
     pub fn gc(&self, grace: Duration) -> Result<GcReport> {
         let mut referenced: HashSet<String> = HashSet::new();
         for run in self.runs()? {
@@ -263,7 +311,7 @@ impl Store {
             (Ok(modified), Some(cutoff)) => modified <= cutoff,
             _ => false,
         };
-        for shard in shards.filter_map(|e| e.ok()) {
+        for shard in shards.filter_map(std::result::Result::ok) {
             let shard_path = shard.path();
             let Ok(meta) = shard.metadata() else { continue };
             if !meta.is_dir() {
@@ -277,7 +325,7 @@ impl Store {
             let Ok(files) = fs::read_dir(&shard_path) else {
                 continue;
             };
-            for file in files.filter_map(|e| e.ok()) {
+            for file in files.filter_map(std::result::Result::ok) {
                 let name = file.file_name().to_string_lossy().into_owned();
                 let Ok(meta) = file.metadata() else { continue };
                 if referenced.contains(&name) || !old_enough(&meta) {
@@ -306,6 +354,11 @@ fn env_dir() -> Option<PathBuf> {
 /// In order of precedence a reference can be:
 /// `latest`, `@` or `@N` (the N-th newest, `@0` being the newest); a full
 /// run id; a run name; a unique prefix of an id; a unique prefix of a name.
+///
+/// # Errors
+///
+/// Fails with [`Error::RunNotFound`] when nothing matches and with
+/// [`Error::AmbiguousRun`] when a prefix matches several runs.
 pub fn pick(runs: &[RunInfo], reference: &str) -> Result<usize> {
     let reference = reference.trim();
     let not_found = || Error::RunNotFound(reference.to_owned());
@@ -366,8 +419,11 @@ pub fn pick(runs: &[RunInfo], reference: &str) -> Result<usize> {
 /// everything else it recorded.
 #[derive(Clone, Debug)]
 pub struct RunInfo {
+    /// The run's directory.
     pub dir: PathBuf,
+    /// The contents of its `meta.json`.
     pub meta: RunMeta,
+    /// The digest of its metrics.
     pub summary: Summary,
     /// In a copy of a store from elsewhere: when it was last synced. The
     /// run is judged as of then, since nothing later is known about it.
@@ -375,10 +431,15 @@ pub struct RunInfo {
 }
 
 impl RunInfo {
-    pub fn load(dir: &Path) -> Result<RunInfo> {
+    /// Read the run in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when its metadata or its metrics cannot be read.
+    pub fn load(dir: &Path) -> Result<Self> {
         let meta = RunMeta::load(dir)?;
         let summary = Summary::load(dir).map_err(|e| Error::io(dir, e))?;
-        Ok(RunInfo {
+        Ok(Self {
             dir: dir.to_path_buf(),
             meta,
             summary,
@@ -386,10 +447,12 @@ impl RunInfo {
         })
     }
 
+    /// The run's id.
     pub fn id(&self) -> &str {
         &self.meta.id
     }
 
+    /// The run's name.
     pub fn name(&self) -> &str {
         &self.meta.name
     }
@@ -400,6 +463,7 @@ impl RunInfo {
         self.status_at(now())
     }
 
+    /// The status as judged at `now` (Unix seconds). See [`RunInfo::status`].
     pub fn status_at(&self, now: f64) -> Status {
         if self.meta.status != Status::Running {
             return self.meta.status;
@@ -430,6 +494,8 @@ impl RunInfo {
         self.runtime_at(now())
     }
 
+    /// Seconds spent working as of `now` (Unix seconds). See
+    /// [`RunInfo::runtime`].
     pub fn runtime_at(&self, now: f64) -> f64 {
         let current = match self.status_at(now) {
             Status::Running => self.clock(now) - self.meta.started,
@@ -480,30 +546,37 @@ impl RunInfo {
         self.meta.ended.unwrap_or_else(|| self.last_sign_of_life())
     }
 
+    /// Step of the most recent log call, if there was one.
     pub fn last_step(&self) -> Option<u64> {
         self.summary.step
     }
 
+    /// The file holding the scalar metrics.
     pub fn metrics_path(&self) -> PathBuf {
         self.dir.join(METRICS_FILE)
     }
 
+    /// The file holding CPU, memory and GPU samples.
     pub fn system_path(&self) -> PathBuf {
         self.dir.join(SYSTEM_FILE)
     }
 
+    /// The file holding the events.
     pub fn events_path(&self) -> PathBuf {
         self.dir.join(EVENTS_FILE)
     }
 
+    /// The file holding weight and gradient statistics.
     pub fn tensors_path(&self) -> PathBuf {
         self.dir.join(TENSORS_FILE)
     }
 
+    /// The file listing artifact versions.
     pub fn artifacts_path(&self) -> PathBuf {
         self.dir.join(ARTIFACTS_FILE)
     }
 
+    /// The file holding what the program printed.
     pub fn output_path(&self) -> PathBuf {
         self.dir.join(OUTPUT_FILE)
     }
@@ -527,6 +600,10 @@ impl RunInfo {
 
     /// Ask the run to stop. The run notices within a second or two, and
     /// stops when its program next asks [`crate::Run::should_stop`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request cannot be written into the run's directory.
     pub fn request_stop(&self, reason: &str) -> Result<()> {
         let path = self.dir.join(STOP_FILE);
         let request = StopRequest {
@@ -538,33 +615,60 @@ impl RunInfo {
     }
 
     /// The full history of every scalar metric.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn scalars(&self) -> Result<Scalars> {
         let path = self.metrics_path();
         Scalars::load(&path).map_err(|e| Error::io(path, e))
     }
 
     /// CPU, memory and GPU samples, in the same shape as the metrics.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn system(&self) -> Result<Scalars> {
         let path = self.system_path();
         Scalars::load(&path).map_err(|e| Error::io(path, e))
     }
 
+    /// Every event the run recorded, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn events(&self) -> Result<Vec<EventRecord>> {
         let path = self.events_path();
         read_jsonl(&path).map_err(|e| Error::io(path, e))
     }
 
+    /// Every weight and gradient snapshot, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn tensors(&self) -> Result<Vec<TensorRecord>> {
         let path = self.tensors_path();
         read_jsonl(&path).map_err(|e| Error::io(path, e))
     }
 
+    /// Every artifact version the run attached, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn artifacts(&self) -> Result<Vec<ArtifactRecord>> {
         let path = self.artifacts_path();
         read_jsonl(&path).map_err(|e| Error::io(path, e))
     }
 
     /// What the program printed, line by line.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn output(&self) -> Result<Vec<OutputRecord>> {
         let path = self.output_path();
         read_jsonl(&path).map_err(|e| Error::io(path, e))

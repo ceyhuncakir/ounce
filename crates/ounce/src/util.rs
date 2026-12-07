@@ -3,14 +3,14 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds since the Unix epoch, with sub-millisecond resolution.
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 /// A random 64-bit value without pulling in a random number crate: the
@@ -19,11 +19,53 @@ pub(crate) fn random_u64() -> u64 {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     hasher.write_u128(nanos);
     hasher.write_u32(std::process::id());
     hasher.finish()
+}
+
+/// One of `items`, chosen by `x`. The slice must not be empty.
+pub(crate) fn pick_by<T: Copy>(items: &[T], x: u64) -> T {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the remainder is below the length, which is a usize"
+    )]
+    let index = (x % items.len() as u64) as usize;
+    items[index]
+}
+
+/// The step of the latest log call, shared by the run's handle, its writer
+/// and the system sampler. There is none before the first call.
+#[derive(Debug)]
+pub(crate) struct StepCounter(AtomicI64);
+
+impl StepCounter {
+    const NONE: i64 = -1;
+
+    pub(crate) fn new(last: Option<u64>) -> Self {
+        Self(AtomicI64::new(last.map_or(Self::NONE, Self::stored)))
+    }
+
+    /// The step of the latest log call, if there was one.
+    pub(crate) fn last(&self) -> Option<u64> {
+        u64::try_from(self.0.load(Ordering::Relaxed)).ok()
+    }
+
+    /// Record a log call at a step the caller chose.
+    pub(crate) fn set(&self, step: u64) {
+        self.0.store(Self::stored(step), Ordering::Relaxed);
+    }
+
+    /// Move on to the next step, and say which it is. The first is 0.
+    pub(crate) fn advance(&self) -> u64 {
+        u64::try_from(self.0.fetch_add(1, Ordering::Relaxed) + 1).unwrap_or(0)
+    }
+
+    /// A step beyond what the counter can hold is kept as the largest it can.
+    fn stored(step: u64) -> i64 {
+        i64::try_from(step).unwrap_or(i64::MAX)
+    }
 }
 
 /// A short lowercase identifier such as `k3x9a2b1`. The first character is
@@ -35,9 +77,8 @@ pub(crate) fn random_id(len: usize) -> String {
     let mut id = String::with_capacity(len);
     for i in 0..len {
         let alphabet = if i == 0 { LETTERS } else { ALNUM };
-        let n = alphabet.len() as u64;
-        id.push(alphabet[(x % n) as usize] as char);
-        x /= n;
+        id.push(char::from(pick_by(alphabet, x)));
+        x /= alphabet.len() as u64;
         if x == 0 {
             x = random_u64();
         }

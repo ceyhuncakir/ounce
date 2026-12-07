@@ -3,7 +3,7 @@
 //! A [`Chart`] is a line chart with labelled axes. Its curves come in four
 //! styles (see [`Look`]): solid blocks, strokes of box-drawing characters,
 //! braille dots, or plain ASCII. The small graphics used inside tables —
-//! sparklines, histogram bars, heatmaps — are in [`small`].
+//! sparklines, histogram bars, heatmaps — are in the `small` module.
 
 mod curve;
 mod pixels;
@@ -38,6 +38,7 @@ pub fn color(index: usize) -> Color {
 
 /// One line on a chart. Points must be ordered by `x`.
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct Line {
     pub color: Color,
     /// Drawn dimmed and underneath the others: the raw data behind a
@@ -56,8 +57,8 @@ pub struct Line {
 }
 
 impl Line {
-    pub fn new(color: Color, points: Vec<(f64, f64)>) -> Line {
-        Line {
+    pub fn new(color: Color, points: Vec<(f64, f64)>) -> Self {
+        Self {
             color,
             faint: false,
             marker: None,
@@ -67,22 +68,22 @@ impl Line {
         }
     }
 
-    pub fn scattered(mut self) -> Line {
+    pub fn scattered(mut self) -> Self {
         self.scatter = true;
         self
     }
 
-    pub fn with_band(mut self, band: Vec<(f64, f64, f64)>) -> Line {
+    pub fn with_band(mut self, band: Vec<(f64, f64, f64)>) -> Self {
         self.band = band;
         self
     }
 
-    pub fn faint(mut self) -> Line {
+    pub fn faint(mut self) -> Self {
         self.faint = true;
         self
     }
 
-    pub fn marked(mut self, marker: Option<char>) -> Line {
+    pub fn marked(mut self, marker: Option<char>) -> Self {
         self.marker = marker;
         self
     }
@@ -122,7 +123,7 @@ pub struct Chart<'a> {
 impl<'a> Chart<'a> {
     /// A chart of `lines` against the step, with everything else as plain
     /// as it gets.
-    pub fn new(lines: &'a [Line], look: Look) -> Chart<'a> {
+    pub fn new(lines: &'a [Line], look: Look) -> Self {
         Chart {
             lines,
             x_axis: XAxis::Step,
@@ -318,7 +319,7 @@ impl Widget for &Chart<'_> {
             for x in plot.x..plot.right() {
                 put(buf, x, y, glyphs.axis_h, axis_style);
             }
-            let x_scale = (plot.width as f64 - 1.0) / (view.x1 - view.x0);
+            let x_scale = (f64::from(plot.width) - 1.0) / (view.x1 - view.x0);
             let mut free_from = area.x;
             let labels = ticks::horizontal(
                 view.x0,
@@ -330,7 +331,7 @@ impl Widget for &Chart<'_> {
             );
             for (value, label) in labels {
                 let col = ((value - view.x0) * x_scale).round();
-                if col < 0.0 || col >= plot.width as f64 {
+                if col < 0.0 || col >= f64::from(plot.width) {
                     continue;
                 }
                 let x = plot.x + col as u16;
@@ -351,7 +352,7 @@ impl Widget for &Chart<'_> {
         if let Some(across) = self.cursor.and_then(|x| view.across(x))
             && (0.0..=1.0).contains(&across)
         {
-            let x = plot.x + (across * (plot.width as f64 - 1.0)).round() as u16;
+            let x = plot.x + (across * (f64::from(plot.width) - 1.0)).round() as u16;
             for y in plot.y..plot.bottom() {
                 put(buf, x, y, glyphs.whisker, axis_style);
             }
@@ -364,7 +365,7 @@ impl Widget for &Chart<'_> {
                 } else {
                     pixels::Grid::Braille
                 };
-                pixels::draw(self.lines, &view, plot, grid, glyphs.markers[0], buf)
+                pixels::draw(self.lines, &view, plot, grid, glyphs.markers[0], buf);
             }
             Look::Line | Look::Ascii => curve::draw(self.lines, &view, plot, self.look, buf),
         }

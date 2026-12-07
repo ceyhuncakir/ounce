@@ -6,6 +6,10 @@
 //! ounce ls
 //! ```
 
+// The simulated weights are `f32`, as real ones are; the numbers they are
+// made from are `f64`.
+#![allow(clippy::cast_possible_truncation)]
+
 use std::time::Duration;
 
 use ounce::{ArtifactOptions, Level, TensorStats};
@@ -192,12 +196,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if run.is_active() {
-            run.update_summary(
-                json!({"best_val_acc": best_acc})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
+            let mut summary = serde_json::Map::new();
+            summary.insert("best_val_acc".to_owned(), json!(best_acc));
+            run.update_summary(summary);
             run.finish()?;
         }
         println!("{:<12} {}  {}", plan.name, run.id(), run.dir().display());

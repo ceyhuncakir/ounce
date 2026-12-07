@@ -25,7 +25,7 @@ pub struct Num(pub f64);
 
 impl From<f64> for Num {
     fn from(v: f64) -> Self {
-        Num(v)
+        Self(v)
     }
 }
 
@@ -55,7 +55,7 @@ impl<'de> Deserialize<'de> for Num {
         struct NumVisitor;
         impl Visitor<'_> for NumVisitor {
             type Value = Num;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a number, or one of \"NaN\", \"Infinity\", \"-Infinity\"")
             }
             fn visit_f64<E>(self, v: f64) -> Result<Num, E> {
@@ -87,19 +87,24 @@ impl<'de> Deserialize<'de> for Num {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
+    /// Detail for whoever is debugging.
     Debug,
+    /// Something worth knowing.
     Info,
+    /// Something that may need attention.
     Warn,
+    /// Something went wrong.
     Error,
 }
 
 impl Level {
+    /// The level as it is written in `events.jsonl`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Level::Debug => "debug",
-            Level::Info => "info",
-            Level::Warn => "warn",
-            Level::Error => "error",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
         }
     }
 }
@@ -114,10 +119,10 @@ impl FromStr for Level {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "debug" => Ok(Level::Debug),
-            "info" => Ok(Level::Info),
-            "warn" | "warning" => Ok(Level::Warn),
-            "error" | "err" => Ok(Level::Error),
+            "debug" => Ok(Self::Debug),
+            "info" => Ok(Self::Info),
+            "warn" | "warning" => Ok(Self::Warn),
+            "error" | "err" => Ok(Self::Error),
             other => Err(format!(
                 "unknown level '{other}' (expected debug, info, warn or error)"
             )),
@@ -134,7 +139,9 @@ pub struct EventRecord {
     /// The step the run was at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,
+    /// How loud it is.
     pub level: Level,
+    /// What happened.
     pub msg: String,
     /// Free-form structured fields.
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -213,31 +220,41 @@ impl LineBuffer {
 /// A fixed-width histogram over `[lo, hi]`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Histogram {
+    /// The lower edge of the first bin.
     pub lo: Num,
+    /// The upper edge of the last bin.
     pub hi: Num,
+    /// How many values fell into each bin, lowest bin first.
     pub counts: Vec<u64>,
 }
 
 /// Statistics of one tensor (a weight, a gradient, an activation) at one step.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TensorRecord {
+    /// Unix time in seconds.
     pub t: f64,
+    /// The step the run was at.
     pub s: u64,
+    /// Which tensor, such as `fc1.weight`.
     pub name: String,
     /// `weight`, `grad`, or whatever the caller chose.
     pub kind: String,
+    /// The tensor's dimensions, when known.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shape: Vec<u64>,
+    /// The statistics themselves.
     #[serde(flatten)]
     pub stats: crate::tensor::TensorStats,
 }
 
 /// One file inside an artifact.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactFile {
     /// Path relative to the artifact root, with `/` separators.
     pub path: String,
+    /// SHA-256 of the contents, as lowercase hex.
     pub sha256: String,
+    /// Size in bytes.
     pub size: u64,
 }
 
@@ -245,11 +262,16 @@ pub struct ArtifactFile {
 /// snapshot, a plot.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ArtifactRecord {
+    /// Unix time in seconds.
     pub t: f64,
+    /// The step this version belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,
+    /// The artifact's name.
     pub name: String,
+    /// Counts from 0 for each name within a run.
     pub version: u32,
+    /// Free-form category such as `model` or `dataset`.
     pub kind: String,
     /// Where the files came from.
     pub source: String,
@@ -258,12 +280,16 @@ pub struct ArtifactRecord {
     pub is_dir: bool,
     /// Hash over the file list; equal digests mean equal contents.
     pub digest: String,
+    /// Total size in bytes.
     pub size: u64,
     /// Whether the bytes were copied into the store.
     pub stored: bool,
+    /// Every file of the artifact.
     pub files: Vec<ArtifactFile>,
+    /// Extra names for this version, such as `best`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Whatever the caller attached.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
 }
@@ -316,7 +342,7 @@ impl<'de> Deserialize<'de> for Key<'de> {
         struct KeyVisitor;
         impl<'de> Visitor<'de> for KeyVisitor {
             type Value = Key<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a string")
             }
             fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Key<'de>, E> {
@@ -340,7 +366,7 @@ impl<'de> Deserialize<'de> for ValuesIn<'de> {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = ValuesIn<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an object of metric values")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -367,7 +393,7 @@ impl<'de> Deserialize<'de> for ScalarLineIn<'de> {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = ScalarLineIn<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a scalar record")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -376,7 +402,7 @@ impl<'de> Deserialize<'de> for ScalarLineIn<'de> {
                     match k.as_ref() {
                         "s" => step = Some(map.next_value::<u64>()?),
                         "t" => t = Some(map.next_value::<f64>()?),
-                        "m" => values = Some(map.next_value::<ValuesIn>()?.0),
+                        "m" => values = Some(map.next_value::<ValuesIn<'_>>()?.0),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -401,10 +427,10 @@ pub fn for_each_scalar_line(
 ) -> u64 {
     let mut skipped = 0;
     for line in bytes.split(|&b| b == b'\n') {
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_slice::<ScalarLineIn>(line) {
+        match serde_json::from_slice::<ScalarLineIn<'_>>(line) {
             Ok(rec) => f(rec.step, rec.t, &rec.values),
             Err(_) => skipped += 1,
         }
@@ -415,20 +441,26 @@ pub fn for_each_scalar_line(
 /// One metric over time. The three vectors always have the same length.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Series {
+    /// The step of each point.
     pub steps: Vec<u64>,
+    /// When each point was logged (Unix seconds).
     pub times: Vec<f64>,
+    /// The values. NaN and infinity appear as such.
     pub values: Vec<f64>,
 }
 
 impl Series {
+    /// Number of points.
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
+    /// Whether there are no points.
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
+    /// The most recent value.
     pub fn last(&self) -> Option<f64> {
         self.values.last().copied()
     }
@@ -443,13 +475,15 @@ impl Series {
 /// Every scalar metric of a run, keyed by name.
 #[derive(Clone, Debug, Default)]
 pub struct Scalars {
+    /// The metrics by name, in name order.
     pub series: BTreeMap<String, Series>,
     /// Number of log records read.
     pub records: u64,
     /// Lines that could not be parsed.
     pub skipped: u64,
-    /// Time of the first and of the latest record.
+    /// Time of the first record.
     pub first_time: Option<f64>,
+    /// Time of the latest record.
     pub last_time: Option<f64>,
     /// Step of the latest record.
     pub last_step: Option<u64>,
@@ -458,8 +492,12 @@ pub struct Scalars {
 impl Scalars {
     /// Read a whole `metrics.jsonl` (or `system.jsonl`). A missing file is an
     /// empty set, not an error: the run simply has not logged anything yet.
-    pub fn load(path: &Path) -> io::Result<Scalars> {
-        let mut scalars = Scalars::default();
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut scalars = Self::default();
         let mut tail = Tail::new(path);
         let chunk = tail.read()?;
         scalars.extend_from_jsonl(&chunk.bytes);
@@ -478,13 +516,12 @@ impl Scalars {
             last_time = Some(t);
             last_step = Some(step);
             for (name, v) in values {
-                match series.get_mut(name.as_ref()) {
-                    Some(s) => s.push(step, t, *v),
-                    None => {
-                        let mut s = Series::default();
-                        s.push(step, t, *v);
-                        series.insert(name.to_string(), s);
-                    }
+                if let Some(s) = series.get_mut(name.as_ref()) {
+                    s.push(step, t, *v);
+                } else {
+                    let mut s = Series::default();
+                    s.push(step, t, *v);
+                    series.insert(name.to_string(), s);
                 }
             }
         });
@@ -495,14 +532,17 @@ impl Scalars {
         self.last_step = last_step;
     }
 
+    /// The history of one metric.
     pub fn get(&self, name: &str) -> Option<&Series> {
         self.series.get(name)
     }
 
+    /// The names of all metrics, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.series.keys().map(String::as_str)
     }
 
+    /// Whether no metric was logged.
     pub fn is_empty(&self) -> bool {
         self.series.is_empty()
     }
@@ -530,19 +570,21 @@ pub struct Tail {
 }
 
 impl Tail {
+    /// Follow `path` from its beginning.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Tail::from_offset(path, 0)
+        Self::from_offset(path, 0)
     }
 
     /// Start at a byte offset that is known to sit on a line boundary.
     pub fn from_offset(path: impl Into<PathBuf>, offset: u64) -> Self {
-        Tail {
+        Self {
             path: path.into(),
             offset,
             carry: Vec::new(),
         }
     }
 
+    /// The file being followed.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -552,6 +594,14 @@ impl Tail {
         self.offset
     }
 
+    /// Read what was appended since the last call.
+    ///
+    /// A file that does not exist yet yields nothing. A last line still waiting
+    /// for its newline is held back until the newline arrives.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
     pub fn read(&mut self) -> io::Result<Chunk> {
         let mut file = match File::open(&self.path) {
             Ok(f) => f,
@@ -581,7 +631,8 @@ impl Tail {
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = std::mem::take(&mut self.carry);
-        bytes.reserve((len - self.offset) as usize);
+        // Only a hint: a size that does not fit is simply not reserved.
+        bytes.reserve(usize::try_from(len - self.offset).unwrap_or(0));
         let read = file.read_to_end(&mut bytes)?;
         self.offset += read as u64;
         match bytes.iter().rposition(|&b| b == b'\n') {
@@ -596,12 +647,17 @@ impl Tail {
 pub fn parse_jsonl<T: DeserializeOwned>(bytes: &[u8]) -> Vec<T> {
     bytes
         .split(|&b| b == b'\n')
-        .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
         .filter_map(|line| serde_json::from_slice(line).ok())
         .collect()
 }
 
 /// Read a whole JSON Lines file. A missing file yields no records.
+///
+/// # Errors
+///
+/// Fails when the file exists but cannot be read. Lines that do not parse are
+/// skipped, not reported.
 pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
     let chunk = Tail::new(path).read()?;
     Ok(parse_jsonl(&chunk.bytes))
@@ -710,7 +766,11 @@ mod tests {
 
     #[test]
     fn scalar_line_format_is_stable() {
-        let buf = line(12, 1765038000.1234, &[("train/loss", 0.25), ("acc", 1.0)]);
+        let buf = line(
+            12,
+            1_765_038_000.123_4,
+            &[("train/loss", 0.25), ("acc", 1.0)],
+        );
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "{\"s\":12,\"t\":1765038000.123,\"m\":{\"train/loss\":0.25,\"acc\":1.0}}\n"

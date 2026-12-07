@@ -36,19 +36,21 @@ pub enum Status {
 }
 
 impl Status {
+    /// The status as it is written in `meta.json`: `running`, `finished` and so on.
     pub fn as_str(self) -> &'static str {
         match self {
-            Status::Running => "running",
-            Status::Finished => "finished",
-            Status::Failed => "failed",
-            Status::Interrupted => "interrupted",
-            Status::Stopped => "stopped",
-            Status::Crashed => "crashed",
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Stopped => "stopped",
+            Self::Crashed => "crashed",
         }
     }
 
+    /// Whether the run is still going.
     pub fn is_active(self) -> bool {
-        self == Status::Running
+        self == Self::Running
     }
 }
 
@@ -62,12 +64,12 @@ impl FromStr for Status {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "running" => Ok(Status::Running),
-            "finished" | "done" => Ok(Status::Finished),
-            "failed" => Ok(Status::Failed),
-            "interrupted" | "killed" => Ok(Status::Interrupted),
-            "stopped" => Ok(Status::Stopped),
-            "crashed" => Ok(Status::Crashed),
+            "running" => Ok(Self::Running),
+            "finished" | "done" => Ok(Self::Finished),
+            "failed" => Ok(Self::Failed),
+            "interrupted" | "killed" => Ok(Self::Interrupted),
+            "stopped" => Ok(Self::Stopped),
+            "crashed" => Ok(Self::Crashed),
             other => Err(format!(
                 "unknown status '{other}' (expected running, finished, failed, interrupted, stopped or crashed)"
             )),
@@ -76,9 +78,11 @@ impl FromStr for Status {
 }
 
 /// The source revision a run was started from.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitInfo {
+    /// The full hash of the commit that was checked out.
     pub commit: String,
+    /// The branch that was checked out; empty on a detached head.
     #[serde(default)]
     pub branch: String,
     /// Tracked files had uncommitted changes.
@@ -106,6 +110,7 @@ pub struct GitInfo {
 pub struct StopRequest {
     /// When it was asked (Unix seconds).
     pub t: f64,
+    /// Why, in the words of whoever asked. May be empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
 }
@@ -113,10 +118,16 @@ pub struct StopRequest {
 /// Contents of `meta.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RunMeta {
+    /// The version of the on-disk format the run was written with.
     pub format: u32,
+    /// The run's unique id, which is also the name of its directory.
     pub id: String,
+    /// A readable name, chosen by the user or generated.
     pub name: String,
+    /// The project the run belongs to.
     pub project: String,
+    /// How the run stands, or how it ended. A stored `running` can be stale:
+    /// [`crate::RunInfo::status`] is the one to ask.
     pub status: Status,
     /// When the run was first created (Unix seconds).
     pub created: f64,
@@ -124,6 +135,7 @@ pub struct RunMeta {
     /// resume.
     #[serde(default)]
     pub started: f64,
+    /// When the run was closed (Unix seconds). Absent while it is going.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<f64>,
     /// Seconds of work in stretches that have ended.
@@ -135,18 +147,25 @@ pub struct RunMeta {
     /// Values the user pinned as the run's results.
     #[serde(default)]
     pub summary: Map<String, Value>,
+    /// Labels to filter by.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Free-form notes.
     #[serde(default)]
     pub notes: String,
+    /// The machine the run is written on.
     #[serde(default)]
     pub host: String,
+    /// The process writing the run.
     #[serde(default)]
     pub pid: u32,
+    /// The directory the program was started in.
     #[serde(default)]
     pub cwd: String,
+    /// The command line the program was started with.
     #[serde(default)]
     pub command: Vec<String>,
+    /// The state of the code, when it was in a git repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
     /// Interpreter and library versions, or anything else worth recording
@@ -165,10 +184,16 @@ pub struct RunMeta {
 }
 
 impl RunMeta {
-    pub fn load(dir: &Path) -> Result<RunMeta> {
+    /// Read the `meta.json` of the run in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read, does not parse, or was written in a
+    /// newer format than this build understands.
+    pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join(META_FILE);
         let bytes = fs::read(&path).map_err(|e| Error::io(&path, e))?;
-        let meta: RunMeta = serde_json::from_slice(&bytes).map_err(|e| Error::json(&path, e))?;
+        let meta: Self = serde_json::from_slice(&bytes).map_err(|e| Error::json(&path, e))?;
         if meta.format > FORMAT_VERSION {
             return Err(Error::invalid(format!(
                 "{} was written by a newer ounce (format {}, this build reads up to {})",
@@ -180,6 +205,11 @@ impl RunMeta {
         Ok(meta)
     }
 
+    /// Write `meta.json` into `dir`, replacing it atomically.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be written.
     pub fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(META_FILE);
         let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::json(&path, e))?;
@@ -193,6 +223,10 @@ impl RunMeta {
 /// Both the training process and the command line go through here, each time
 /// starting from what is on disk, so an edit from one is not undone by the
 /// other's next write.
+///
+/// # Errors
+///
+/// Fails when `meta.json` cannot be read, or cannot be written back.
 pub fn update_meta(dir: &Path, change: impl FnOnce(&mut RunMeta)) -> Result<RunMeta> {
     let mut meta = RunMeta::load(dir)?;
     change(&mut meta);

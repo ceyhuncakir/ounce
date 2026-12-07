@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(sparkline(&[], 10, blocks), "");
         assert_eq!(sparkline(&[1.0, 2.0], 10, blocks).chars().count(), 2);
         assert_eq!(sparkline(&[0.0, f64::NAN, 1.0], 3, blocks), "▁ █");
-        let many: Vec<f64> = (0..1000).map(|i| i as f64).collect();
+        let many: Vec<f64> = (0..1000).map(f64::from).collect();
         let s = sparkline(&many, 20, blocks);
         assert_eq!(s.chars().count(), 20);
         assert!(s.starts_with('▁') && s.ends_with('█'));
@@ -123,7 +123,7 @@ mod tests {
         let ascii = Look::Ascii.glyphs();
         assert_eq!(sparkline(&[0.0, 1.0, 2.0, 3.0], 4, ascii), "_.-'");
         assert_eq!(sparkline(&[5.0, 5.0, 5.0], 3, ascii), "---");
-        let loss: Vec<f64> = (0..200).map(|i| (-(i as f64) / 30.0).exp()).collect();
+        let loss: Vec<f64> = (0..200).map(|i| (-f64::from(i) / 30.0).exp()).collect();
         assert_eq!(sparkline(&loss, 12, ascii), "'-..________");
     }
 

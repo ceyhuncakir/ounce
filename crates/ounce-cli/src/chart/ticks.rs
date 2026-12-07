@@ -185,7 +185,7 @@ pub(super) fn vertical(lo: f64, hi: f64, rows: u16, log: bool) -> Vertical {
     }
     let pad = (hi - lo) * 0.05;
     let (bottom, top) = (lo - pad, hi + pad);
-    let per_row = (rows as f64 - 1.0) / (top - bottom);
+    let per_row = (f64::from(rows) - 1.0) / (top - bottom);
     let ticks = if log {
         log_ticks(bottom, top, (rows as usize).div_ceil(3).clamp(2, 8))
     } else {
@@ -199,7 +199,7 @@ pub(super) fn vertical(lo: f64, hi: f64, rows: u16, log: bool) -> Vertical {
     // Listed from the top.
     for (value, label) in ticks.into_iter().rev() {
         let row = ((top - value) * per_row).round();
-        if row < 0.0 || row >= rows as f64 {
+        if row < 0.0 || row >= f64::from(rows) {
             continue;
         }
         if placed.last().is_none_or(|(last, _)| *last != row as u16) {
@@ -404,7 +404,7 @@ mod tests {
         for (lo, hi) in ranges {
             for rows in 2..45u16 {
                 let scale = vertical(lo, hi, rows, false);
-                let unit = (scale.top - scale.bottom) / (rows as f64 - 1.0);
+                let unit = (scale.top - scale.bottom) / (f64::from(rows) - 1.0);
                 assert!(unit > 0.0, "{lo}..{hi} on {rows}: {scale:?}");
                 // Nothing falls off either end: every value is within half
                 // a row of a row.
@@ -431,7 +431,7 @@ mod tests {
                 }
                 for (row, label) in &scale.ticks {
                     if let Ok(value) = label.parse::<f64>() {
-                        let expected = scale.top - *row as f64 * unit;
+                        let expected = scale.top - f64::from(*row) * unit;
                         assert!(
                             (value - expected).abs() <= unit * 0.51 + expected.abs() * 1e-9,
                             "{label} on row {row} of {scale:?}"

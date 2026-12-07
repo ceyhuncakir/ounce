@@ -224,7 +224,7 @@ pub fn weights(ctx: &mut Ctx<'_>, args: &WeightsArgs) -> Result<()> {
         )?;
     }
     write!(ctx.out, "{}", table.render(&ctx.style))?;
-    let snapshots = groups.iter().map(|g| g.len()).max().unwrap_or(0);
+    let snapshots = groups.iter().map(Vec::len).max().unwrap_or(0);
     if !args.history && snapshots > 1 {
         writeln!(
             ctx.out,

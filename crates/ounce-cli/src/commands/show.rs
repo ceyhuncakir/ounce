@@ -203,7 +203,7 @@ pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
             .column("COUNT", Align::Right)
             .column("TREND", Align::Left);
         for (name, m) in &run.summary.metrics {
-            let number = |v: Option<f64>| v.map(fmt::num).unwrap_or_else(|| "-".into());
+            let number = |v: Option<f64>| v.map_or_else(|| "-".into(), fmt::num);
             let last = if m.last.0.is_finite() {
                 Cell::new(fmt::num(m.last.0))
             } else {

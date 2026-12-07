@@ -35,34 +35,34 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 7] = [
-        Tab::Charts,
-        Tab::Overview,
-        Tab::Events,
-        Tab::Output,
-        Tab::System,
-        Tab::Weights,
-        Tab::Artifacts,
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Charts,
+        Self::Overview,
+        Self::Events,
+        Self::Output,
+        Self::System,
+        Self::Weights,
+        Self::Artifacts,
     ];
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Tab::Charts => "Charts",
-            Tab::Overview => "Overview",
-            Tab::Events => "Events",
-            Tab::Output => "Output",
-            Tab::System => "System",
-            Tab::Weights => "Weights",
-            Tab::Artifacts => "Artifacts",
+            Self::Charts => "Charts",
+            Self::Overview => "Overview",
+            Self::Events => "Events",
+            Self::Output => "Output",
+            Self::System => "System",
+            Self::Weights => "Weights",
+            Self::Artifacts => "Artifacts",
         }
     }
 
     fn index(self) -> usize {
-        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+        Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
 
     fn has_charts(self) -> bool {
-        matches!(self, Tab::Charts | Tab::System)
+        matches!(self, Self::Charts | Self::System)
     }
 }
 
@@ -94,8 +94,8 @@ pub(crate) struct RunData {
 }
 
 impl RunData {
-    fn new(run: &RunInfo) -> RunData {
-        RunData {
+    fn new(run: &RunInfo) -> Self {
+        Self {
             scalars: Scalars::default(),
             system: Scalars::default(),
             events: Vec::new(),
@@ -229,8 +229,8 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new(store: Store, filter: RunFilter) -> Result<App> {
-        let mut app = App {
+    pub(crate) fn new(store: Store, filter: RunFilter) -> Result<Self> {
+        let mut app = Self {
             store,
             filter,
             all: Vec::new(),
@@ -428,7 +428,7 @@ impl App {
                             .contains(&self.metric_filter.to_lowercase())
                     }
             })
-            .map(|name| name.to_string())
+            .map(ToString::to_string)
             .collect()
     }
 
@@ -502,7 +502,7 @@ impl App {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Tab => self.set_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
             KeyCode::BackTab => {
-                self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()])
+                self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]);
             }
             KeyCode::Char(c @ '1'..='7') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char('s') => self.smooth = (self.smooth + 1) % SMOOTHING.len(),
@@ -693,7 +693,7 @@ impl App {
                 match code {
                     KeyCode::Up | KeyCode::Char('k') => self.tensor = self.tensor.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        self.tensor = (self.tensor + 1).min(rows.saturating_sub(1))
+                        self.tensor = (self.tensor + 1).min(rows.saturating_sub(1));
                     }
                     KeyCode::Home | KeyCode::Char('g') => self.tensor = 0,
                     KeyCode::End | KeyCode::Char('G') => self.tensor = rows.saturating_sub(1),
@@ -762,7 +762,10 @@ impl App {
             return;
         };
         let (lo, hi) = self.window.unwrap_or((whole_lo, whole_hi));
-        let centre = self.pointer.unwrap_or((lo + hi) / 2.0).clamp(lo, hi);
+        let centre = self
+            .pointer
+            .unwrap_or_else(|| f64::midpoint(lo, hi))
+            .clamp(lo, hi);
         let width = if closer {
             (hi - lo) / 2.0
         } else {
@@ -832,10 +835,10 @@ impl App {
                 }
             }
             KeyCode::PageUp | KeyCode::Char('[') => {
-                self.panel = self.panel.saturating_sub(per_page)
+                self.panel = self.panel.saturating_sub(per_page);
             }
             KeyCode::PageDown | KeyCode::Char(']') => {
-                self.panel = (self.panel + per_page).min(last)
+                self.panel = (self.panel + per_page).min(last);
             }
             KeyCode::Home | KeyCode::Char('g') => self.panel = 0,
             KeyCode::End | KeyCode::Char('G') => self.panel = last,

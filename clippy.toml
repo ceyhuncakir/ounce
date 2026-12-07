@@ -1,0 +1,5 @@
+# Tests may unwrap: a panic there is the failure being looked for.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# Names that are not code and need no backticks in documentation.
+doc-valid-idents = ["PyTorch", "NumPy", "TensorBoard", "PyO3", "..", "JSON Lines", "GitHub"]

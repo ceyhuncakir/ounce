@@ -16,11 +16,17 @@ pub(crate) const METRICS_FILE: &str = "metrics.jsonl";
 /// Latest value and extremes of one metric.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MetricSummary {
+    /// The most recent value.
     pub last: Num,
+    /// The step it was logged at.
     pub last_step: u64,
+    /// The smallest finite value.
     pub min: Num,
+    /// The step of the smallest value.
     pub min_step: u64,
+    /// The largest finite value.
     pub max: Num,
+    /// The step of the largest value.
     pub max_step: u64,
     /// Sum of the finite values, for the mean.
     pub sum: f64,
@@ -33,7 +39,7 @@ pub struct MetricSummary {
 
 impl Default for MetricSummary {
     fn default() -> Self {
-        MetricSummary {
+        Self {
             last: Num(f64::NAN),
             last_step: 0,
             min: Num(f64::INFINITY),
@@ -48,6 +54,7 @@ impl Default for MetricSummary {
 }
 
 impl MetricSummary {
+    /// Take in one more value, logged at `step`.
     pub fn update(&mut self, step: u64, v: f64) {
         self.last = Num(v);
         self.last_step = step;
@@ -138,12 +145,12 @@ impl Pace {
     /// Steps per second lately. `None` until two log calls lie apart in
     /// both time and step.
     pub fn recent(&self) -> Option<f64> {
-        Pace::rate(self.older.or(self.first)?, self.last?)
+        Self::rate(self.older.or(self.first)?, self.last?)
     }
 
     /// Steps per second over the whole stretch of work.
     pub fn overall(&self) -> Option<f64> {
-        Pace::rate(self.first?, self.last?)
+        Self::rate(self.first?, self.last?)
     }
 }
 
@@ -164,6 +171,7 @@ pub struct Summary {
     /// Number of log calls.
     #[serde(default)]
     pub records: u64,
+    /// The digest of each metric, by name.
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricSummary>,
     /// How fast the run has been going.
@@ -173,13 +181,12 @@ pub struct Summary {
 
 impl Summary {
     pub(crate) fn record(&mut self, step: u64, name: &str, v: f64) {
-        match self.metrics.get_mut(name) {
-            Some(m) => m.update(step, v),
-            None => {
-                let mut m = MetricSummary::default();
-                m.update(step, v);
-                self.metrics.insert(name.to_owned(), m);
-            }
+        if let Some(m) = self.metrics.get_mut(name) {
+            m.update(step, v);
+        } else {
+            let mut m = MetricSummary::default();
+            m.update(step, v);
+            self.metrics.insert(name.to_owned(), m);
         }
     }
 
@@ -194,13 +201,12 @@ impl Summary {
             last_step = Some(step);
             pace.tick(step, t);
             for (name, v) in values {
-                match metrics.get_mut(name.as_ref()) {
-                    Some(m) => m.update(step, *v),
-                    None => {
-                        let mut m = MetricSummary::default();
-                        m.update(step, *v);
-                        metrics.insert(name.to_string(), m);
-                    }
+                if let Some(m) = metrics.get_mut(name.as_ref()) {
+                    m.update(step, *v);
+                } else {
+                    let mut m = MetricSummary::default();
+                    m.update(step, *v);
+                    metrics.insert(name.to_string(), m);
                 }
             }
         });
@@ -213,8 +219,12 @@ impl Summary {
     /// Reads `summary.json` and then catches up with whatever `metrics.jsonl`
     /// holds beyond it. Never writes: any number of readers can call this
     /// while the run is being written.
-    pub fn load(dir: &Path) -> io::Result<Summary> {
-        let cached: Option<Summary> = match fs::read(dir.join(SUMMARY_FILE)) {
+    ///
+    /// # Errors
+    ///
+    /// Fails when `summary.json` or `metrics.jsonl` exists but cannot be read.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let cached: Option<Self> = match fs::read(dir.join(SUMMARY_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes).ok(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -228,11 +238,11 @@ impl Summary {
         let mut summary = match cached {
             Some(s) if s.metrics_len <= len => s,
             // No digest, or one that describes more data than exists: rebuild.
-            Some(s) => Summary {
+            Some(s) => Self {
                 heartbeat: s.heartbeat,
-                ..Summary::default()
+                ..Self::default()
             },
-            None => Summary::default(),
+            None => Self::default(),
         };
         if summary.metrics_len < len {
             let mut tail = Tail::from_offset(&metrics_path, summary.metrics_len);
@@ -340,7 +350,7 @@ mod tests {
 
         // A digest that covers the first part, then more data plus a torn line.
         fs::write(dir.join(SUMMARY_FILE), serde_json::to_vec(&full).unwrap()).unwrap();
-        let mut all = first.clone();
+        let mut all = first;
         all.extend(lines(&[(2, &[("loss", 0.25)])]));
         let complete_len = all.len() as u64;
         all.extend_from_slice(b"{\"s\":3,\"t\":1.0,\"m\":{\"lo");
@@ -354,7 +364,7 @@ mod tests {
         assert_eq!(caught_up.metrics["acc"].count, 1);
 
         // A digest claiming more data than exists is thrown away.
-        let mut lying = caught_up.clone();
+        let mut lying = caught_up;
         lying.metrics_len = 1_000_000;
         lying.records = 999;
         fs::write(dir.join(SUMMARY_FILE), serde_json::to_vec(&lying).unwrap()).unwrap();
