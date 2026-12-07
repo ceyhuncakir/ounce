@@ -17,7 +17,7 @@ It is written in Rust. Logging costs well under a microsecond per call, the whee
 **A prebuilt wheel.** Every [release](https://github.com/ceyhuncakir/ounce/releases) carries wheels for Linux (x86-64 and arm64), macOS (Intel and Apple silicon) and Windows (x86-64). Download the one for your platform and install the file into the Python environment you train in:
 
 ```sh
-pip install ounce_ml-0.1.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install ./ounce_ml-0.1.0-cp39-abi3-*.whl
 ```
 
 One wheel serves every Python from 3.9 up, has no dependencies, and brings the `ounce` command with it.
