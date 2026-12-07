@@ -7,13 +7,7 @@ fn line(points: Vec<(f64, f64)>) -> Line {
 }
 
 fn chart(lines: &[Line], look: Look) -> Chart<'_> {
-    Chart {
-        lines,
-        x_axis: XAxis::Step,
-        log_y: false,
-        look,
-        grid: false,
-    }
+    Chart::new(lines, look)
 }
 
 fn rows_of(chart: &Chart<'_>, width: u16, height: u16) -> Vec<String> {
@@ -657,4 +651,262 @@ fn buffer_text_trims_blanks_and_groups_colour_runs() {
     buf.set_string(3, 0, "c", Style::default().fg(Color::Red));
     assert_eq!(buffer_to_text(&buf, false), " abc\n\n");
     assert_eq!(buffer_to_text(&buf, true), " \x1b[31mabc\x1b[0m\n\n");
+}
+
+#[test]
+fn a_band_is_a_haze_behind_its_line() {
+    // A level line at 5 with a band from 2 to 8 around it.
+    let mean: Vec<(f64, f64)> = (0..=20).map(|i| (i as f64, 5.0)).collect();
+    let band = vec![(0.0, 2.0, 8.0), (20.0, 2.0, 8.0)];
+    let lines = [line(mean).with_band(band)];
+    for look in Look::ALL {
+        let glyphs = look.glyphs();
+        let rows = render(&lines, 50, 16, look);
+        let row_of = |label: &str| {
+            rows.iter()
+                .position(|r| r.starts_with(&format!("{label} {}", glyphs.tick_y)))
+                .unwrap_or_else(|| panic!("{look:?}: no {label} in {rows:#?}"))
+        };
+        let plot = plot_rows(&rows, look);
+        let (top, middle, bottom) = (row_of("8"), row_of("5"), row_of("2"));
+        // Filled from edge to edge, although the band has only two points.
+        for (i, row) in plot.iter().enumerate().take(bottom + 1).skip(top) {
+            assert_eq!(inked(row).len(), row.len(), "{look:?} row {i}: {rows:#?}");
+        }
+        // Nothing above or below it, and the axis makes room for it.
+        assert!(plot[..top].iter().all(|r| inked(r).is_empty()), "{look:?}");
+        assert!(
+            plot[bottom + 1..].iter().all(|r| inked(r).is_empty()),
+            "{look:?}"
+        );
+        // The band is dim; the line through it is not.
+        let text = chart_to_text(&chart(&lines, look), 50, 16, true);
+        assert!(
+            text.contains("\x1b[2;36m") && text.contains("\x1b[36m"),
+            "{look:?}: {text:?}"
+        );
+        if !look.is_fine() {
+            // The stroke styles dot the band in and draw the line over it.
+            assert!(
+                plot[top].iter().all(|c| *c == glyphs.whisker),
+                "{look:?}: {rows:#?}"
+            );
+            assert!(
+                plot[middle].iter().all(|c| *c == '─' || *c == '-'),
+                "{look:?}"
+            );
+        }
+    }
+    // A band that narrows to nothing leaves just the line at that end.
+    let wedge =
+        [line(vec![(0.0, 5.0), (20.0, 5.0)]).with_band(vec![(0.0, 0.0, 10.0), (20.0, 5.0, 5.0)])];
+    let rows = render(&wedge, 50, 16, Look::Line);
+    let plot = plot_rows(&rows, Look::Line);
+    let column = |c: usize| plot.iter().filter(|r| !r[c].is_whitespace()).count();
+    assert!(column(0) > 8 && column(plot[0].len() - 1) == 1, "{rows:#?}");
+    assert!((3..8).contains(&column(plot[0].len() / 2)), "{rows:#?}");
+}
+
+#[test]
+fn points_in_no_order_are_marks_not_a_scribble() {
+    // One point per run, in whatever order the runs come.
+    let points = vec![(3.0, 1.0), (1.0, 4.0), (2.0, 2.0), (1.0, 3.0)];
+    for look in Look::ALL {
+        let mark = look.glyphs().markers[0];
+        let lines = [line(points.clone()).scattered()];
+        let rows = render(&lines, 40, 12, look);
+        let plot = plot_rows(&rows, look);
+        let marks: usize = plot.iter().flatten().filter(|c| **c == mark).count();
+        let ink: usize = plot.iter().map(|r| inked(r).len()).sum();
+        assert_eq!((marks, ink), (4, 4), "{look:?}: {rows:#?}");
+        // Its own marker, when it has one.
+        let lines = [line(points.clone()).scattered().marked(Some('#'))];
+        let text = render(&lines, 40, 12, look).join("\n");
+        assert_eq!(text.matches('#').count(), 4, "{look:?}");
+
+        // Points on one spot say how many they are, rather than pass for one.
+        let mut piled = vec![(1.0, 10.0), (9.0, 90.0)];
+        piled.extend([(5.0, 50.0); 3]);
+        let lines = [line(piled.clone()).scattered()];
+        let rows = render(&lines, 40, 12, look);
+        let plot: String = plot_rows(&rows, look).iter().flatten().collect();
+        let seen: String = plot.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(
+            seen.chars().filter(|c| *c == mark).count(),
+            2,
+            "{look:?}: {rows:#?}"
+        );
+        assert!(
+            seen.contains('3') && seen.chars().count() == 3,
+            "{look:?}: {rows:#?}"
+        );
+        piled.extend([(5.0, 50.0); 20]);
+        let rows = render(&[line(piled).scattered()], 40, 12, look);
+        let plot: String = plot_rows(&rows, look).iter().flatten().collect();
+        assert!(
+            plot.contains('+'),
+            "{look:?}: more than nine is many: {rows:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_stretch_of_the_axis_can_be_pinned() {
+    let points: Vec<(f64, f64)> = (0..=100).map(|i| (i as f64, i as f64)).collect();
+    let lines = [line(points)];
+    for look in Look::ALL {
+        let pinned = Chart {
+            x_range: Some((40.0, 60.0)),
+            ..chart(&lines, look)
+        };
+        let rows = rows_of(&pinned, 50, 12);
+        // The horizontal axis is the stretch asked for ...
+        let labels = rows.last().unwrap();
+        assert!(
+            labels.contains("40") && labels.contains("60"),
+            "{look:?}: {labels}"
+        );
+        assert!(
+            !labels.contains("100") && !labels.contains(" 0 "),
+            "{look:?}: {labels}"
+        );
+        // ... and the vertical one fits what lies inside it.
+        let left: Vec<&str> = rows[..10]
+            .iter()
+            .filter_map(|r| r.split_whitespace().next())
+            .collect();
+        assert!(
+            left.contains(&"60") && left.contains(&"40"),
+            "{look:?}: {rows:#?}"
+        );
+        assert!(
+            !left.contains(&"100") && !left.contains(&"0"),
+            "{look:?}: {rows:#?}"
+        );
+        // Wider than the data: the axis still goes where it was told.
+        let wide = Chart {
+            x_range: Some((0.0, 400.0)),
+            ..chart(&lines, look)
+        };
+        let rows = rows_of(&wide, 50, 12);
+        assert!(rows.last().unwrap().contains("400"), "{look:?}: {rows:#?}");
+        let plot = plot_rows(&rows, look);
+        let rightmost = plot
+            .iter()
+            .filter_map(|r| inked(r).last().copied())
+            .max()
+            .unwrap();
+        assert!(rightmost <= plot[0].len() / 4 + 1, "{look:?}: {rows:#?}");
+        // A stretch with nothing in it says so.
+        let empty = Chart {
+            x_range: Some((500.0, 600.0)),
+            ..chart(&lines, look)
+        };
+        assert!(
+            rows_of(&empty, 50, 12)
+                .iter()
+                .any(|r| r.contains("nothing in this stretch"))
+        );
+    }
+}
+
+#[test]
+fn a_log_horizontal_axis_and_named_positions() {
+    // Learning rates a factor of ten apart land the same distance apart.
+    let points = vec![(0.001, 1.0), (0.01, 2.0), (0.1, 3.0), (1.0, 4.0)];
+    let lines = [line(points).scattered()];
+    let logged = Chart {
+        x_axis: XAxis::Value,
+        log_x: true,
+        ..chart(&lines, Look::Ascii)
+    };
+    let rows = rows_of(&logged, 64, 12);
+    let labels = rows.last().unwrap();
+    for label in ["0.001", "0.01", "0.1", "1"] {
+        assert!(labels.contains(label), "missing {label} in {labels}");
+    }
+    let plot = plot_rows(&rows, Look::Ascii);
+    let mut columns: Vec<usize> = plot.iter().flat_map(|r| inked(r)).collect();
+    columns.sort_unstable();
+    let gaps: Vec<usize> = columns.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.iter().all(|g| g.abs_diff(gaps[0]) <= 1), "{gaps:?}");
+    // Nothing positive to show on it.
+    let below = [line(vec![(-1.0, 1.0), (0.0, 2.0)]).scattered()];
+    let nothing = Chart {
+        log_x: true,
+        ..chart(&below, Look::Ascii)
+    };
+    assert!(
+        rows_of(&nothing, 40, 10)
+            .iter()
+            .any(|r| r.contains("no positive values"))
+    );
+
+    // Categories: a name under each position, with room on either side.
+    let names = ["adam".to_owned(), "sgd".to_owned(), "lion".to_owned()];
+    let lines = [line(vec![(0.0, 1.0), (1.0, 3.0), (2.0, 2.0), (0.0, 1.5)]).scattered()];
+    let named = Chart {
+        x_axis: XAxis::Value,
+        x_names: &names,
+        ..chart(&lines, Look::Line)
+    };
+    let rows = rows_of(&named, 62, 12);
+    let labels = rows.last().unwrap();
+    let at = |name: &str| {
+        labels
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} in {labels}"))
+    };
+    assert!(at("adam") < at("sgd") && at("sgd") < at("lion"), "{labels}");
+    assert!(
+        at("adam") > 8 && at("lion") + 8 <= 62,
+        "not on the edges: {labels}"
+    );
+    // A plain number axis has plain numbers, without a unit.
+    let plain = Chart {
+        x_axis: XAxis::Value,
+        ..chart(&lines, Look::Line)
+    };
+    let labels = rows_of(&plain, 62, 12).pop().unwrap();
+    assert!(labels.contains("0.5") && labels.contains("1.5"), "{labels}");
+}
+
+#[test]
+fn a_cursor_is_a_dotted_line_from_top_to_bottom() {
+    let points: Vec<(f64, f64)> = (0..=100).map(|i| (i as f64, 50.0)).collect();
+    let lines = [line(points)];
+    for look in Look::ALL {
+        let whisker = look.glyphs().whisker;
+        let with_cursor = Chart {
+            cursor: Some(25.0),
+            ..chart(&lines, look)
+        };
+        let rows = rows_of(&with_cursor, 46, 12);
+        let plot = plot_rows(&rows, look);
+        let columns: std::collections::BTreeSet<usize> = plot
+            .iter()
+            .flat_map(|r| {
+                r.iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c == whisker)
+                    .map(|(i, _)| i)
+            })
+            .collect();
+        assert_eq!(columns.len(), 1, "{look:?}: {rows:#?}");
+        let column = *columns.first().unwrap();
+        let width = plot[0].len();
+        assert!(
+            column.abs_diff(width / 4) <= 1,
+            "{look:?}: column {column} of {width}"
+        );
+        // Every row but the one the line itself is on.
+        let marked = plot.iter().filter(|r| r[column] == whisker).count();
+        assert_eq!(marked, plot.len() - 1, "{look:?}: {rows:#?}");
+        // Outside what is shown, there is no cursor to draw.
+        let off = Chart {
+            cursor: Some(500.0),
+            ..chart(&lines, look)
+        };
+        assert_eq!(rows_of(&off, 46, 12), render(&lines, 46, 12, look));
+    }
 }

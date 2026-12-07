@@ -47,6 +47,12 @@ pub struct Line {
     /// no colour.
     pub marker: Option<char>,
     pub points: Vec<(f64, f64)>,
+    /// A range around the line, as `(x, low, high)` ordered by `x`: where
+    /// the runs behind a mean lie. Drawn as a haze behind the line.
+    pub band: Vec<(f64, f64, f64)>,
+    /// Draw the points one by one instead of joining them: for points in
+    /// no particular order, such as one per run.
+    pub scatter: bool,
 }
 
 impl Line {
@@ -56,7 +62,19 @@ impl Line {
             faint: false,
             marker: None,
             points,
+            band: Vec::new(),
+            scatter: false,
         }
+    }
+
+    pub fn scattered(mut self) -> Line {
+        self.scatter = true;
+        self
+    }
+
+    pub fn with_band(mut self, band: Vec<(f64, f64, f64)>) -> Line {
+        self.band = band;
+        self
     }
 
     pub fn faint(mut self) -> Line {
@@ -76,6 +94,8 @@ pub enum XAxis {
     Step,
     /// Seconds since the start of the run.
     Time,
+    /// Plain numbers: another metric, or a setting of the runs.
+    Value,
 }
 
 /// A line chart with labelled axes.
@@ -84,11 +104,53 @@ pub struct Chart<'a> {
     pub lines: &'a [Line],
     pub x_axis: XAxis,
     pub log_y: bool,
+    pub log_x: bool,
     pub look: Look,
     /// Draw faint guide lines across the chart at the labelled values. They
     /// need colour to stay in the background, and the ASCII style, whose
     /// curves are made of the same dashes, never draws them.
     pub grid: bool,
+    /// Show this stretch of the horizontal axis rather than all the data.
+    pub x_range: Option<(f64, f64)>,
+    /// When the horizontal axis stands for categories at 0, 1, 2 ...: their
+    /// names.
+    pub x_names: &'a [String],
+    /// A place on the horizontal axis to mark with a vertical line.
+    pub cursor: Option<f64>,
+}
+
+impl<'a> Chart<'a> {
+    /// A chart of `lines` against the step, with everything else as plain
+    /// as it gets.
+    pub fn new(lines: &'a [Line], look: Look) -> Chart<'a> {
+        Chart {
+            lines,
+            x_axis: XAxis::Step,
+            log_y: false,
+            log_x: false,
+            look,
+            grid: false,
+            x_range: None,
+            x_names: &[],
+            cursor: None,
+        }
+    }
+}
+
+/// The smallest and largest finite `x` among the points of `lines`.
+pub fn x_extent(lines: &[Line]) -> Option<(f64, f64)> {
+    let xs = lines.iter().flat_map(|line| {
+        line.points
+            .iter()
+            .map(|p| p.0)
+            .chain(line.band.iter().map(|b| b.0))
+    });
+    let (lo, hi) = xs
+        .filter(|x| x.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
+        });
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// The ranges a chart shows, and how values map onto its area.
@@ -97,29 +159,35 @@ struct View {
     x1: f64,
     y0: f64,
     y1: f64,
+    log_x: bool,
     log_y: bool,
+}
+
+fn scaled(value: f64, log: bool) -> Option<f64> {
+    if log {
+        (value.is_finite() && value > 0.0).then(|| value.log10())
+    } else {
+        value.is_finite().then_some(value)
+    }
 }
 
 impl View {
     /// A value on the vertical axis, in the chart's own space.
     fn scale(&self, y: f64) -> Option<f64> {
-        if self.log_y {
-            (y.is_finite() && y > 0.0).then(|| y.log10())
-        } else {
-            y.is_finite().then_some(y)
-        }
+        scaled(y, self.log_y)
+    }
+
+    /// How far across a value on the horizontal axis lies: 0 at the left
+    /// edge, 1 at the right.
+    fn across(&self, x: f64) -> Option<f64> {
+        scaled(x, self.log_x).map(|x| (x - self.x0) / (self.x1 - self.x0))
     }
 
     /// Where a point falls: across from 0 at the left edge to 1 at the
     /// right, and down from 0 at the top edge to 1 at the bottom.
     fn place(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
         let y = self.scale(y)?;
-        x.is_finite().then(|| {
-            (
-                (x - self.x0) / (self.x1 - self.x0),
-                (self.y1 - y) / (self.y1 - self.y0),
-            )
-        })
+        Some((self.across(x)?, (self.y1 - y) / (self.y1 - self.y0)))
     }
 }
 
@@ -132,17 +200,30 @@ impl Chart<'_> {
             x1: f64::NEG_INFINITY,
             y0: f64::INFINITY,
             y1: f64::NEG_INFINITY,
+            log_x: self.log_x,
             log_y: self.log_y,
         };
+        // A stretch asked for outright is shown as asked; the vertical axis
+        // then fits what lies inside it.
+        let pinned = self.x_range.and_then(|(from, to)| {
+            let (from, to) = (scaled(from, self.log_x)?, scaled(to, self.log_x)?);
+            (from < to).then_some((from, to))
+        });
         // A faint line that will not be drawn should not stretch the axes.
         let drawn = self
             .lines
             .iter()
             .filter(|line| !line.faint || self.look.is_fine());
         for line in drawn {
-            for &(x, y) in &line.points {
-                let Some(y) = view.scale(y) else { continue };
-                if !x.is_finite() {
+            let edges = line
+                .band
+                .iter()
+                .flat_map(|&(x, low, high)| [(x, low), (x, high)]);
+            for (x, y) in line.points.iter().copied().chain(edges) {
+                let (Some(x), Some(y)) = (scaled(x, self.log_x), view.scale(y)) else {
+                    continue;
+                };
+                if pinned.is_some_and(|(from, to)| x < from || x > to) {
                     continue;
                 }
                 view.x0 = view.x0.min(x);
@@ -153,6 +234,13 @@ impl Chart<'_> {
         }
         if view.x0 > view.x1 {
             return None;
+        }
+        if let Some((from, to)) = pinned {
+            (view.x0, view.x1) = (from, to);
+        } else if !self.x_names.is_empty() {
+            // Categories: room on either side of the first and the last.
+            view.x0 = view.x0.min(0.0) - 0.5;
+            view.x1 = view.x1.max(self.x_names.len() as f64 - 1.0) + 0.5;
         }
         let scale = ticks::vertical(view.y0, view.y1, rows, self.log_y);
         view.y0 = scale.bottom;
@@ -176,7 +264,9 @@ impl Widget for &Chart<'_> {
         let plot_height = area.height - if with_x_axis { 2 } else { 0 };
         let Some((view, y_ticks)) = self.view(plot_height) else {
             let has_points = self.lines.iter().any(|l| !l.points.is_empty());
-            let message = if self.log_y && has_points {
+            let message = if self.x_range.is_some() {
+                "nothing in this stretch"
+            } else if has_points && (self.log_y || self.log_x) {
                 "no positive values"
             } else {
                 "no data"
@@ -230,7 +320,15 @@ impl Widget for &Chart<'_> {
             }
             let x_scale = (plot.width as f64 - 1.0) / (view.x1 - view.x0);
             let mut free_from = area.x;
-            for (value, label) in ticks::horizontal(view.x0, view.x1, plot.width, self.x_axis) {
+            let labels = ticks::horizontal(
+                view.x0,
+                view.x1,
+                plot.width,
+                self.x_axis,
+                self.log_x,
+                self.x_names,
+            );
+            for (value, label) in labels {
                 let col = ((value - view.x0) * x_scale).round();
                 if col < 0.0 || col >= plot.width as f64 {
                     continue;
@@ -249,9 +347,25 @@ impl Widget for &Chart<'_> {
             }
         }
 
+        // The cursor: a dotted line from top to bottom, behind the curves.
+        if let Some(across) = self.cursor.and_then(|x| view.across(x))
+            && (0.0..=1.0).contains(&across)
+        {
+            let x = plot.x + (across * (plot.width as f64 - 1.0)).round() as u16;
+            for y in plot.y..plot.bottom() {
+                put(buf, x, y, glyphs.whisker, axis_style);
+            }
+        }
+
         match self.look {
-            Look::Blocks => pixels::draw(self.lines, &view, plot, pixels::Grid::Blocks, buf),
-            Look::Braille => pixels::draw(self.lines, &view, plot, pixels::Grid::Braille, buf),
+            Look::Blocks | Look::Braille => {
+                let grid = if self.look == Look::Blocks {
+                    pixels::Grid::Blocks
+                } else {
+                    pixels::Grid::Braille
+                };
+                pixels::draw(self.lines, &view, plot, grid, glyphs.markers[0], buf)
+            }
             Look::Line | Look::Ascii => curve::draw(self.lines, &view, plot, self.look, buf),
         }
     }
@@ -263,6 +377,17 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: char, style: Style) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         cell.modifier = Modifier::empty();
         cell.set_char(symbol).set_style(style);
+    }
+}
+
+/// What to draw where `count` points fall on one spot: the mark for one,
+/// their number for a few, a plus beyond nine. Three runs that ended in the
+/// same place should not look like one.
+fn pile(mark: char, count: usize) -> char {
+    match count {
+        0 | 1 => mark,
+        2..=9 => char::from_digit(count as u32, 10).unwrap_or('+'),
+        _ => '+',
     }
 }
 

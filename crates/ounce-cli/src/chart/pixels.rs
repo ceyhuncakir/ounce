@@ -8,11 +8,14 @@
 //! A line drawn through more points than there are columns shows the band
 //! they cover rather than one value picked from it.
 
+use std::collections::BTreeMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 
 use super::curve::Track;
-use super::{Line, View, line_style, put};
+use super::{Line, View, line_style, pile, put};
 
 /// The grid inside each cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +78,9 @@ struct Canvas {
     rows: usize,
     grid: Grid,
     bits: Vec<u8>,
-    /// Index of the line that last drew into each cell.
-    owner: Vec<usize>,
+    /// The line that last drew into each cell, and whether what it drew
+    /// there was its band rather than the line itself.
+    owner: Vec<(usize, bool)>,
 }
 
 impl Canvas {
@@ -86,11 +90,11 @@ impl Canvas {
             rows,
             grid,
             bits: vec![0; cols * rows],
-            owner: vec![0; cols * rows],
+            owner: vec![(0, false); cols * rows],
         }
     }
 
-    fn dot(&mut self, x: i64, y: i64, line: usize) {
+    fn dot(&mut self, x: i64, y: i64, line: (usize, bool)) {
         let per_row = self.grid.per_row();
         if x < 0 || y < 0 || x >= (self.cols * 2) as i64 || y >= (self.rows * per_row) as i64 {
             return;
@@ -101,7 +105,7 @@ impl Canvas {
         self.owner[cell] = line;
     }
 
-    fn segment(&mut self, (x0, y0): (i64, i64), (x1, y1): (i64, i64), line: usize) {
+    fn segment(&mut self, (x0, y0): (i64, i64), (x1, y1): (i64, i64), line: (usize, bool)) {
         let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
         let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
         let (mut x, mut y, mut err) = (x0, y0, dx + dy);
@@ -123,7 +127,14 @@ impl Canvas {
     }
 }
 
-pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, grid: Grid, buf: &mut Buffer) {
+pub(super) fn draw(
+    lines: &[Line],
+    view: &View,
+    plot: Rect,
+    grid: Grid,
+    mark: char,
+    buf: &mut Buffer,
+) {
     let mut canvas = Canvas::new(plot.width as usize, plot.height as usize, grid);
     let dots_x = plot.width as f64 * 2.0 - 1.0;
     // Heights are measured from the centre of the top row to the centre of
@@ -137,10 +148,44 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, grid: Grid, buf: &mu
             .round()
             .clamp(0.0, last_dot) as i64
     };
+    // Underneath everything, the bands: the range a group of runs spans.
+    // Between two points of a band its edges run straight, and every dot
+    // column in between is filled from edge to edge.
+    for (index, line) in lines.iter().enumerate() {
+        let mut previous: Option<(i64, f64, f64)> = None; // column, low edge, high edge
+        for &(x, low, high) in &line.band {
+            let (Some((across, low)), Some((_, high))) =
+                (view.place((x, low)), view.place((x, high)))
+            else {
+                continue;
+            };
+            let column = (across * dots_x).round() as i64;
+            let from = match previous {
+                Some((from, ..)) if from < column => from,
+                _ => column,
+            };
+            for at in from..=column {
+                let (a, b) = match previous {
+                    Some((start, a, b)) if start < column => {
+                        let t = (at - start) as f64 / (column - start) as f64;
+                        (a + (low - a) * t, b + (high - b) * t)
+                    }
+                    _ => (low, high),
+                };
+                canvas.segment((at, dot_row(a)), (at, dot_row(b)), (index, true));
+            }
+            previous = Some((column, low, high));
+        }
+    }
+
     let order = (0..lines.len())
         .filter(|&i| lines[i].faint)
         .chain((0..lines.len()).filter(|&i| !lines[i].faint));
     for index in order {
+        // Points that stand alone are drawn as whole marks, further down.
+        if lines[index].scatter {
+            continue;
+        }
         // Collapse the points that share a dot column into one vertical
         // stroke, so a million points cost no more than a thousand.
         let mut column: Option<(i64, i64, i64, i64, i64)> = None; // x, first, last, min, max
@@ -148,9 +193,9 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, grid: Grid, buf: &mu
         let mut stroke =
             |canvas: &mut Canvas, (x, first, last, min, max): (i64, i64, i64, i64, i64)| {
                 if let Some(from) = previous {
-                    canvas.segment(from, (x, first), index);
+                    canvas.segment(from, (x, first), (index, false));
                 }
-                canvas.segment((x, min), (x, max), index);
+                canvas.segment((x, min), (x, max), (index, false));
                 previous = Some((x, last));
             };
         for &point in &lines[index].points {
@@ -180,13 +225,42 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, grid: Grid, buf: &mu
                 continue;
             }
             let symbol = grid.symbol(bits);
-            let style = line_style(&lines[canvas.owner[cell]]);
+            let (index, band) = canvas.owner[cell];
+            let mut style = line_style(&lines[index]);
+            if band {
+                style = style.add_modifier(Modifier::DIM);
+            }
             put(buf, plot.x + col as u16, plot.y + row as u16, symbol, style);
         }
     }
 
+    // Points that stand alone, one mark each: a single dot would be lost.
+    for line in lines.iter().filter(|line| line.scatter) {
+        let mut spots: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+        for &point in &line.points {
+            let Some((across, down)) = view.place(point) else {
+                continue;
+            };
+            if !(-1e-9..=1.0 + 1e-9).contains(&across) || !(-0.5..=1.5).contains(&down) {
+                continue;
+            }
+            let col = (across * (plot.width as f64 - 1.0)).round().max(0.0) as u16;
+            let row = (dot_row(down) / grid.per_row() as i64) as u16;
+            *spots
+                .entry((col.min(plot.width - 1), row.min(plot.height - 1)))
+                .or_default() += 1;
+        }
+        for ((col, row), count) in spots {
+            let symbol = pile(line.marker.unwrap_or(mark), count);
+            put(buf, plot.x + col, plot.y + row, symbol, line_style(line));
+        }
+    }
+
     // Markers go on last so that nothing cuts through them.
-    let marked: Vec<&Line> = lines.iter().filter(|l| l.marker.is_some()).collect();
+    let marked: Vec<&Line> = lines
+        .iter()
+        .filter(|l| l.marker.is_some() && !l.scatter)
+        .collect();
     for (nth, line) in marked.iter().enumerate() {
         let track = Track::new(line, view, plot.width as usize, plot.height as usize);
         let Some(marker) = line.marker else { continue };
@@ -242,7 +316,7 @@ mod tests {
                 .zip(corners)
             {
                 let mut canvas = Canvas::new(2, 2, grid);
-                canvas.dot(x, y, 0);
+                canvas.dot(x, y, (0, false));
                 let cell = (y as usize / per_row) * 2 + x as usize / 2;
                 assert_eq!(
                     grid.symbol(canvas.bits[cell]).to_string(),
@@ -254,7 +328,7 @@ mod tests {
             // Outside the canvas nothing is drawn, and nothing panics.
             let mut canvas = Canvas::new(2, 2, grid);
             for (x, y) in [(-1, 0), (0, -1), (4, 0), (0, last + 1)] {
-                canvas.dot(x, y, 0);
+                canvas.dot(x, y, (0, false));
             }
             assert!(canvas.bits.iter().all(|b| *b == 0));
         }
@@ -263,7 +337,7 @@ mod tests {
     #[test]
     fn a_segment_joins_its_ends_without_gaps() {
         let mut canvas = Canvas::new(4, 2, Grid::Blocks);
-        canvas.segment((0, 0), (7, 5), 0);
+        canvas.segment((0, 0), (7, 5), (0, false));
         // Every column of points from left to right has something in it.
         for x in 0..8usize {
             let column = (0..6usize)

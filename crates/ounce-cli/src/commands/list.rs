@@ -11,6 +11,7 @@ use super::{aggregate, filter_runs, metric_names, status_paint};
 use crate::Ctx;
 use crate::cli::{Agg, CompareArgs, LsArgs};
 use crate::fmt;
+use crate::groups::{self, Group, Grouping, Spread};
 use crate::series;
 use crate::style::{Align, Cell, Column, Paint, Table};
 
@@ -190,12 +191,225 @@ pub(crate) fn run_json(run: &RunInfo, now: f64) -> Value {
     })
 }
 
+/// The grouping asked for on the command line, if any.
+pub(crate) fn grouping_of(group_by: &[String], across: &[String]) -> Option<Grouping> {
+    let keys = |given: &[String]| -> Vec<String> {
+        split_keys(given).into_iter().map(str::to_owned).collect()
+    };
+    if !group_by.is_empty() {
+        Some(Grouping::By(keys(group_by)))
+    } else if !across.is_empty() {
+        Some(Grouping::Across(keys(across)))
+    } else {
+        None
+    }
+}
+
+/// What the runs of a group are doing, in a few words: `finished`, or
+/// `3 finished, 1 running`.
+fn states(group: &Group<'_>, now: f64) -> String {
+    let mut counts: Vec<(ounce::Status, usize)> = Vec::new();
+    for run in &group.runs {
+        let status = run.status_at(now);
+        match counts.iter_mut().find(|(s, _)| *s == status) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((status, 1)),
+        }
+    }
+    match counts.as_slice() {
+        [(only, _)] => only.to_string(),
+        several => several
+            .iter()
+            .map(|(status, n)| format!("{n} {status}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+/// `ounce ls --group-by` and `--across`: one row per group of runs.
+fn ls_groups(
+    ctx: &mut Ctx<'_>,
+    args: &LsArgs,
+    runs: &[RunInfo],
+    grouping: &Grouping,
+) -> Result<()> {
+    let glyphs = ctx.glyphs();
+    let mut found = groups::group(runs, grouping);
+    let names = metric_names(runs);
+    let of = |group: &Group<'_>, name: &str| -> Option<Spread> {
+        groups::spread(
+            group
+                .runs
+                .iter()
+                .filter_map(|run| metric_value(run, name, args.agg)),
+        )
+    };
+
+    // Sorted by what sets the groups apart, unless a metric is named: then
+    // by the group's mean of it, smallest first.
+    if let Some(key) = &args.sort {
+        let chosen = series::select(&names, std::slice::from_ref(key));
+        let metric = match chosen.as_slice() {
+            [one] => *one,
+            [] => bail!("groups are sorted by a logged metric; '{key}' is not one"),
+            many => bail!(
+                "'{key}' matches several metrics ({}); name one exactly",
+                many.join(", ")
+            ),
+        };
+        found.sort_by(|a, b| {
+            compare_present(
+                of(a, metric).map(|s| s.mean),
+                of(b, metric).map(|s| s.mean),
+                args.reverse,
+                |x, y| x.total_cmp(y),
+            )
+        });
+    } else if args.reverse {
+        found.reverse();
+    }
+    let matched = found.len();
+    if !args.all {
+        found.truncate(args.limit);
+    }
+
+    if args.json {
+        let list: Vec<Value> = found
+            .iter()
+            .map(|group| {
+                let metrics: Map<String, Value> = names
+                    .iter()
+                    .filter_map(|name| {
+                        let s = of(group, name)?;
+                        Some((
+                            name.to_string(),
+                            json!({"mean": s.mean, "std": s.std, "min": s.min, "max": s.max, "runs": s.n}),
+                        ))
+                    })
+                    .collect();
+                json!({
+                    "group": group.key.iter().cloned().collect::<Map<String, Value>>(),
+                    "runs": group.runs.iter().map(|r| r.meta.id.clone()).collect::<Vec<_>>(),
+                    "metrics": metrics,
+                })
+            })
+            .collect();
+        writeln!(ctx.out, "{}", serde_json::to_string_pretty(&list)?)?;
+        return Ok(());
+    }
+
+    let cells = |f: &dyn Fn(&Group<'_>) -> Cell| -> Vec<Cell> { found.iter().map(f).collect() };
+    let mut columns: Vec<Column> = Vec::new();
+    for (index, (key, _)) in found[0].key.iter().enumerate() {
+        columns.push(Column::new(
+            key.clone(),
+            Align::Left,
+            cells(&|g| match &g.key[index].1 {
+                Value::Null => Cell::painted("-", Paint::DIM),
+                value => Cell::new(glyphs.truncate(&fmt::value(value), 24)),
+            }),
+        ));
+    }
+    columns.push(Column::new(
+        "RUNS",
+        Align::Right,
+        cells(&|g| Cell::new(fmt::count(g.runs.len() as u64))),
+    ));
+    columns.push(Column::new(
+        "STATE",
+        Align::Left,
+        cells(&|g| {
+            let text = states(g, ctx.now);
+            let paint = match g.runs.iter().map(|r| r.status_at(ctx.now)).max_by_key(|s| {
+                // The colour of the state most worth noticing.
+                match s {
+                    ounce::Status::Failed | ounce::Status::Crashed => 3,
+                    ounce::Status::Running => 2,
+                    ounce::Status::Interrupted | ounce::Status::Stopped => 1,
+                    ounce::Status::Finished => 0,
+                }
+            }) {
+                Some(status) => status_paint(status),
+                None => Paint::PLAIN,
+            };
+            Cell::painted(glyphs.truncate(&text, 32), paint)
+        }),
+    ));
+
+    let explicit = !args.metrics.is_empty();
+    let chosen: Vec<&str> = if explicit {
+        let chosen = series::select(&names, &args.metrics);
+        if chosen.is_empty() {
+            bail!(
+                "no metric matches {:?} (logged: {})",
+                args.metrics.join(","),
+                names.join(", ")
+            );
+        }
+        chosen
+    } else {
+        let mut ranked: Vec<(u8, &str)> =
+            names.iter().map(|name| (interest(name), *name)).collect();
+        ranked.sort();
+        ranked.into_iter().map(|(_, name)| name).collect()
+    };
+    let mut used: usize = columns.iter().map(|c| c.width() + 2).sum();
+    let mut hidden = 0;
+    let mut full = false;
+    for name in chosen {
+        let column = Column::new(
+            name,
+            Align::Right,
+            cells(&|g| match of(g, name) {
+                Some(spread) => Cell::new(groups::mean_and_spread(&spread, glyphs.plus_minus)),
+                None => Cell::painted("-", Paint::DIM),
+            }),
+        );
+        let needed = column.width() + 2;
+        if explicit || (!full && used + needed <= ctx.width + 2) {
+            used += needed;
+            columns.push(column);
+        } else {
+            full = true;
+            hidden += 1;
+        }
+    }
+    write!(
+        ctx.out,
+        "{}",
+        Table::from_columns(columns).render(&ctx.style)
+    )?;
+
+    let mut notes = vec![format!(
+        "mean {}spread of the {} value across each group's runs",
+        glyphs.plus_minus,
+        format!("{:?}", args.agg).to_lowercase()
+    )];
+    if matched > found.len() {
+        notes.push(format!(
+            "{} of {matched} groups shown (-a for all)",
+            found.len()
+        ));
+    }
+    if hidden > 0 {
+        notes.push(format!(
+            "{hidden} more metric{} (-m to choose)",
+            if hidden == 1 { "" } else { "s" }
+        ));
+    }
+    writeln!(ctx.out, "{}", ctx.style.dim(&notes.join(glyphs.sep)))?;
+    Ok(())
+}
+
 pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
     let glyphs = ctx.glyphs();
     let store = ctx.store()?;
     let all = store.runs()?;
     let total = all.len();
     let mut runs = filter_runs(all, &args.filter, ctx.now)?;
+    if let (Some(grouping), false) = (grouping_of(&args.group_by, &args.across), runs.is_empty()) {
+        return ls_groups(ctx, args, &runs, &grouping);
+    }
     sort_runs(
         &mut runs,
         args.sort.as_deref(),

@@ -187,7 +187,7 @@ pub(super) fn vertical(lo: f64, hi: f64, rows: u16, log: bool) -> Vertical {
     let (bottom, top) = (lo - pad, hi + pad);
     let per_row = (rows as f64 - 1.0) / (top - bottom);
     let ticks = if log {
-        log_ticks(bottom, top, rows)
+        log_ticks(bottom, top, (rows as usize).div_ceil(3).clamp(2, 8))
     } else {
         let (ticks, step) = linear_ticks(bottom, top, (rows as usize / 2).clamp(2, 10));
         ticks
@@ -213,9 +213,9 @@ pub(super) fn vertical(lo: f64, hi: f64, rows: u16, log: bool) -> Vertical {
     }
 }
 
-/// Tick positions on a log axis (as log10) and their labels.
-fn log_ticks(y0: f64, y1: f64, rows: u16) -> Vec<(f64, String)> {
-    let max = (rows as usize).div_ceil(3).clamp(2, 8);
+/// Tick positions on a log axis (as log10) and their labels, at most about
+/// `max` of them.
+fn log_ticks(y0: f64, y1: f64, max: usize) -> Vec<(f64, String)> {
     // Candidates at 1, 2 and 5 times each power of ten.
     let mut fine: Vec<(f64, String)> = Vec::new();
     let mut decades: Vec<(f64, String)> = Vec::new();
@@ -253,9 +253,35 @@ fn log_ticks(y0: f64, y1: f64, rows: u16) -> Vec<(f64, String)> {
 
 /// Tick positions on the horizontal axis and their labels, for a plot `cols`
 /// wide.
-pub(super) fn horizontal(x0: f64, x1: f64, cols: u16, axis: XAxis) -> Vec<(f64, String)> {
+pub(super) fn horizontal(
+    x0: f64,
+    x1: f64,
+    cols: u16,
+    axis: XAxis,
+    log: bool,
+    names: &[String],
+) -> Vec<(f64, String)> {
     let max = (cols as usize / 14).clamp(2, 8);
+    // Categories: every one of them, at its own position.
+    if !names.is_empty() {
+        return names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (i as f64, name.clone()))
+            .filter(|(at, _)| (x0..=x1).contains(at))
+            .collect();
+    }
+    if log {
+        return log_ticks(x0, x1, max);
+    }
     match axis {
+        XAxis::Value => {
+            let (ticks, step) = linear_ticks(x0, x1, max);
+            ticks
+                .into_iter()
+                .map(|v| (v, tick_label(v, step)))
+                .collect()
+        }
         XAxis::Step => {
             let (ticks, _) = linear_ticks(x0, x1, max);
             ticks

@@ -608,6 +608,9 @@ fn the_style_changes_the_drawing_and_nothing_else() {
         vec!["history", "alpha"],
         vec!["logs", "alpha", "-t"],
         vec!["reproduce", "alpha"],
+        vec!["ls", "--group-by", "lr"],
+        vec!["plot", "--group-by", "lr", "-m", "train/loss"],
+        vec!["plot", "-x", "lr", "-m", "train/loss"],
         vec!["plot", "alpha", "--smooth", "0.9", "--log", "-x", "time"],
     ] {
         let mut styled = vec!["--style", "ascii"];
@@ -809,6 +812,212 @@ fn logs_progress_stop_and_reproduce() {
         .fails_with("no run matches");
     // Ended runs have no time left.
     assert!(!fixture.run(&["ls"]).ok().contains("LEFT"));
+}
+
+#[test]
+fn groups_ranges_and_other_axes() {
+    let fixture = Fixture::new("groups");
+    // Two learning rates, three seeds each. The higher rate ends lower.
+    for (lr, optimizer) in [(0.1, "sgd"), (0.01, "adam")] {
+        for seed in 1..=3u64 {
+            let run = fixture.start(
+                "sweep",
+                &format!("lr{lr}-s{seed}"),
+                json!({"lr": lr, "seed": seed, "optimizer": optimizer}),
+            );
+            for step in 0..40u64 {
+                let floor = if lr > 0.05 { 0.2 } else { 0.6 } + seed as f64 * 0.01;
+                run.log([
+                    ("loss", floor + 2.0 / (step as f64 + 1.0)),
+                    ("epoch", (step / 10) as f64),
+                ]);
+            }
+            run.finish().unwrap();
+        }
+    }
+
+    // One row per group, with the mean and the spread across its runs.
+    let by_lr = fixture.run(&["ls", "--group-by", "lr", "-m", "loss"]).ok();
+    let rows: Vec<&str> = by_lr.lines().collect();
+    assert_eq!(
+        rows[0].split_whitespace().collect::<Vec<_>>(),
+        ["lr", "RUNS", "STATE", "loss"]
+    );
+    assert!(
+        rows[1].starts_with("0.01     3  finished  0.67 ±0.01"),
+        "{by_lr}"
+    );
+    assert!(
+        rows[2].starts_with("0.1      3  finished  0.27 ±0.01"),
+        "{by_lr}"
+    );
+    assert!(
+        rows[3].contains("mean ±spread of the last value"),
+        "{by_lr}"
+    );
+    // Sorted by a metric: the group that did best comes first.
+    let sorted = fixture
+        .run(&["ls", "--group-by", "lr", "--sort", "loss"])
+        .ok();
+    assert!(
+        sorted.lines().nth(1).unwrap().starts_with("0.1 "),
+        "{sorted}"
+    );
+    // Across the seeds: the groups are named by what else differs.
+    let across = fixture.run(&["ls", "--across", "seed", "-m", "loss"]).ok();
+    assert_eq!(
+        across
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["lr", "optimizer", "RUNS", "STATE", "loss"]
+    );
+    assert_eq!(across.lines().count(), 4, "{across}");
+    let json: Value =
+        serde_json::from_str(&fixture.run(&["ls", "--across", "seed", "--json"]).ok()).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 2);
+    assert_eq!(json[0]["group"], json!({"lr": 0.01, "optimizer": "adam"}));
+    assert_eq!(json[0]["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(json[0]["metrics"]["loss"]["runs"], 3);
+    assert!((json[0]["metrics"]["loss"]["std"].as_f64().unwrap() - 0.01).abs() < 1e-9);
+    fixture
+        .run(&["ls", "--group-by", "lr", "--sort", "nothing"])
+        .fails_with("groups are sorted by a logged metric");
+
+    // A line per group, with the range of its runs dotted in around it.
+    let grouped = fixture
+        .run(&[
+            "plot", "--across", "seed", "-m", "loss", "--style", "ascii", "--width", "80",
+        ])
+        .ok();
+    assert!(
+        grouped.starts_with("loss  mean of each group, and the range its runs span\n"),
+        "{grouped}"
+    );
+    let legend = legend_lines(&grouped);
+    assert_eq!(legend.len(), 0, "groups have runs, not points: {grouped}");
+    let groups: Vec<&str> = grouped.lines().filter(|l| l.contains(" 3 runs")).collect();
+    assert_eq!(groups.len(), 2, "{grouped}");
+    assert!(
+        groups[0].contains("-*-  lr=0.01 optimizer=adam   last 0.67 +-0.01"),
+        "{grouped}"
+    );
+    assert!(
+        groups[1].contains("-o-  lr=0.1 optimizer=sgd "),
+        "{grouped}"
+    );
+    assert!(grouped.is_ascii());
+    // In colour the fine styles draw the range as a haze of the line's colour.
+    let hazy = fixture
+        .run(&[
+            "--color",
+            "always",
+            "plot",
+            "--group-by",
+            "lr",
+            "-m",
+            "loss",
+        ])
+        .ok();
+    assert!(
+        hazy.contains("\x1b[2;36m") && hazy.contains("\x1b[36m"),
+        "{hazy:?}"
+    );
+
+    // One point per run against a setting; names for what is not a number.
+    let against = fixture
+        .run(&[
+            "plot", "-m", "loss", "-x", "lr", "--log-x", "--style", "ascii", "--width", "70",
+        ])
+        .ok();
+    assert!(
+        against.starts_with("loss  last value of each run against lr\n"),
+        "{against}"
+    );
+    // Three seeds end on nearly the same spot: shown as their number, so
+    // that six runs do not pass for two.
+    let marks: String = against
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with("++"))
+        .filter_map(|l| l.split_once(['|', '+']).map(|(_, plot)| plot.to_owned()))
+        .collect::<String>()
+        .split_whitespace()
+        .collect();
+    assert_eq!(marks, "33", "{against}");
+    assert!(
+        against.contains("all runs   lowest 0.26 at 0.1   highest 0.68 at 0.01   6 runs"),
+        "{against}"
+    );
+    assert!(
+        against.contains("lowest: lr0.1-s1 | highest: lr0.01-s3"),
+        "{against}"
+    );
+    let named = fixture
+        .run(&[
+            "plot",
+            "-m",
+            "loss",
+            "-x",
+            "optimizer",
+            "--style",
+            "ascii",
+            "--width",
+            "70",
+        ])
+        .ok();
+    let axis = named.lines().find(|l| l.contains("adam")).unwrap();
+    assert!(
+        axis.find("adam").unwrap() < axis.find("sgd").unwrap(),
+        "{named}"
+    );
+    fixture
+        .run(&["plot", "-m", "loss", "-x", "optimizer", "--log-x"])
+        .fails_with("cannot go on a log axis");
+
+    // One metric against another, and a stretch of the axis.
+    let epochs = fixture
+        .run(&[
+            "plot", "lr0.1-s1", "-m", "loss", "-x", "epoch", "--style", "ascii",
+        ])
+        .ok();
+    assert!(epochs.starts_with("loss  against epoch\n"), "{epochs}");
+    assert!(epochs.contains("40 points"), "{epochs}");
+    let stretch = fixture
+        .run(&[
+            "plot", "lr0.1-s1", "-m", "loss", "--from", "10", "--to", "20", "--style", "ascii",
+        ])
+        .ok();
+    assert!(stretch.starts_with("loss  from 10 to 20\n"), "{stretch}");
+    assert!(stretch.contains("11 points"), "{stretch}");
+    let labels = stretch.lines().rev().nth(1).unwrap();
+    assert!(
+        labels.contains("10") && labels.contains("20") && !labels.contains("30"),
+        "{stretch}"
+    );
+    // The legend speaks of the stretch shown, not of the whole run.
+    assert!(stretch.contains("max 0.3918"), "{stretch}");
+    assert!(
+        fixture
+            .run(&["plot", "lr0.1-s1", "-m", "loss", "--from", "500"])
+            .ok()
+            .contains("nothing in this stretch")
+    );
+
+    // Every run with a tag, without naming them.
+    let all = fixture.run(&["plot", "-p", "sweep", "-m", "loss"]).ok();
+    assert_eq!(legend_lines(&all).len(), 6, "{all}");
+    fixture
+        .run(&["plot", "-p", "nope"])
+        .fails_with("no run matches");
+    fixture
+        .run(&["plot", "--from", "5", "--to", "1"])
+        .fails_with("--from must be less than --to");
+    fixture
+        .run(&["plot", "-x", "nonsense"])
+        .fails_with("'nonsense' is not step, time, a logged metric");
 }
 
 /// Stands in for ssh: rsync hands it a host and a command, and it runs the

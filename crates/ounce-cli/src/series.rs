@@ -11,7 +11,9 @@ use crate::chart::XAxis;
 /// seconds since then.
 pub fn points(series: &Series, axis: XAxis, start: f64) -> Vec<(f64, f64)> {
     let mut points: Vec<(f64, f64)> = match axis {
-        XAxis::Step => series
+        // Against anything else, points are first put in step order and
+        // then given their place by `against`.
+        XAxis::Step | XAxis::Value => series
             .steps
             .iter()
             .zip(&series.values)
@@ -30,6 +32,91 @@ pub fn points(series: &Series, axis: XAxis, start: f64) -> Vec<(f64, f64)> {
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     points
+}
+
+/// Pair the points of one metric with the values another metric had at the
+/// same steps.
+///
+/// `by_step` holds `(step, y)` ordered by step. The result holds `(x, y)` in
+/// the same order, `x` being the value of the other metric at the latest
+/// step not after the point's own. Points from before the other metric was
+/// first logged, and ones where it was not a number, are left out.
+pub fn against(by_step: &[(f64, f64)], other: &Series) -> Vec<(f64, f64)> {
+    let mut known: Vec<(f64, f64)> = other
+        .steps
+        .iter()
+        .zip(&other.values)
+        .map(|(step, value)| (*step as f64, *value))
+        .collect();
+    if known.windows(2).any(|w| w[0].0 > w[1].0) {
+        known.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut next = 0;
+    let mut current: Option<f64> = None;
+    by_step
+        .iter()
+        .filter_map(|&(step, y)| {
+            while next < known.len() && known[next].0 <= step {
+                current = Some(known[next].1);
+                next += 1;
+            }
+            current.filter(|x| x.is_finite()).map(|x| (x, y))
+        })
+        .collect()
+}
+
+/// Whether points are in order along the horizontal axis, so that joining
+/// them makes a curve rather than a scribble.
+pub fn is_ordered(points: &[(f64, f64)]) -> bool {
+    points.windows(2).all(|w| w[0].0 <= w[1].0)
+}
+
+/// The part of a curve between `from` and `to`, with a point exactly on each
+/// edge where the curve crosses it, so that what is drawn reaches the sides
+/// of the chart. `points` must be ordered by `x`.
+pub fn window(points: &[(f64, f64)], from: f64, to: f64) -> Vec<(f64, f64)> {
+    let on_edge = |a: (f64, f64), b: (f64, f64), x: f64| -> (f64, f64) {
+        if b.0 == a.0 {
+            (x, b.1)
+        } else {
+            (x, a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0))
+        }
+    };
+    let mut out = Vec::new();
+    for (i, &point) in points.iter().enumerate() {
+        let before = i.checked_sub(1).map(|j| points[j]);
+        if (from..=to).contains(&point.0) {
+            // Coming in from the left of the stretch.
+            if let Some(previous) = before.filter(|p| p.0 < from && point.0 > from) {
+                out.push(on_edge(previous, point, from));
+            }
+            out.push(point);
+        } else if point.0 > to {
+            if let Some(previous) = before.filter(|p| p.0 < to) {
+                // Straight across, when the stretch holds no point at all.
+                if previous.0 < from {
+                    out.push(on_edge(previous, point, from));
+                }
+                out.push(on_edge(previous, point, to));
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// The point of a curve nearest to `x`. `points` must be ordered by `x`.
+pub fn nearest(points: &[(f64, f64)], x: f64) -> Option<(f64, f64)> {
+    let after = points.partition_point(|p| p.0 < x);
+    let candidates = [
+        after.checked_sub(1),
+        (after < points.len()).then_some(after),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(|i| points[i])
+        .min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
 }
 
 /// Exponential moving average with start-up bias correction, the smoothing
@@ -155,6 +242,79 @@ mod tests {
             points(&unordered, XAxis::Step, 0.0),
             [(2.0, 3.0), (3.0, 4.0), (5.0, 1.0), (6.0, 2.0)]
         );
+    }
+
+    #[test]
+    fn one_metric_against_another() {
+        // The loss at every step; the epoch logged at the start of each.
+        let loss: Vec<(f64, f64)> = (0..6).map(|s| (s as f64, 10.0 - s as f64)).collect();
+        let epoch = series(&[0, 2, 4], &[0.0; 3], &[1.0, 2.0, 3.0]);
+        assert_eq!(
+            against(&loss, &epoch),
+            [
+                (1.0, 10.0),
+                (1.0, 9.0),
+                (2.0, 8.0),
+                (2.0, 7.0),
+                (3.0, 6.0),
+                (3.0, 5.0)
+            ]
+        );
+        // Nothing is known of the other metric before its first value.
+        let late = series(&[3], &[0.0], &[7.0]);
+        assert_eq!(against(&loss, &late), [(7.0, 7.0), (7.0, 6.0), (7.0, 5.0)]);
+        // A value that is not a number places nothing.
+        let holed = series(&[0, 2, 4], &[0.0; 3], &[1.0, f64::NAN, 3.0]);
+        assert_eq!(against(&loss, &holed).len(), 4);
+        // Logged out of order: the steps decide, not the order in the file.
+        let shuffled = series(&[4, 0, 2], &[0.0; 3], &[3.0, 1.0, 2.0]);
+        assert_eq!(against(&loss, &shuffled), against(&loss, &epoch));
+        assert!(against(&loss, &series(&[], &[], &[])).is_empty());
+        assert!(against(&[], &epoch).is_empty());
+
+        assert!(is_ordered(&against(&loss, &epoch)));
+        assert!(!is_ordered(&[(1.0, 0.0), (0.5, 0.0)]));
+        assert!(is_ordered(&[]));
+    }
+
+    #[test]
+    fn a_window_reaches_exactly_to_its_edges() {
+        let line: Vec<(f64, f64)> = (0..=10).map(|i| (i as f64 * 10.0, i as f64)).collect();
+        assert_eq!(
+            window(&line, 25.0, 55.0),
+            [
+                (25.0, 2.5),
+                (30.0, 3.0),
+                (40.0, 4.0),
+                (50.0, 5.0),
+                (55.0, 5.5)
+            ]
+        );
+        // Edges that fall on points add nothing.
+        assert_eq!(
+            window(&line, 20.0, 40.0),
+            [(20.0, 2.0), (30.0, 3.0), (40.0, 4.0)]
+        );
+        // Wider than the curve: all of it, and nothing made up beyond it.
+        assert_eq!(window(&line, -50.0, 500.0), line);
+        // Between two points: the stretch of the line that passes through.
+        assert_eq!(window(&line, 41.0, 44.0), [(41.0, 4.1), (44.0, 4.4)]);
+        // Wholly outside.
+        assert!(window(&line, 200.0, 300.0).is_empty());
+        assert!(window(&line, -9.0, -1.0).is_empty());
+        assert!(window(&[], 0.0, 1.0).is_empty());
+        assert_eq!(window(&[(5.0, 1.0)], 0.0, 10.0), [(5.0, 1.0)]);
+    }
+
+    #[test]
+    fn the_nearest_point_to_a_place() {
+        let line = [(0.0, 5.0), (10.0, 6.0), (20.0, 7.0)];
+        assert_eq!(nearest(&line, 9.0), Some((10.0, 6.0)));
+        assert_eq!(nearest(&line, 4.0), Some((0.0, 5.0)));
+        assert_eq!(nearest(&line, 10.0), Some((10.0, 6.0)));
+        assert_eq!(nearest(&line, -100.0), Some((0.0, 5.0)));
+        assert_eq!(nearest(&line, 1e9), Some((20.0, 7.0)));
+        assert_eq!(nearest(&[], 1.0), None);
     }
 
     #[test]

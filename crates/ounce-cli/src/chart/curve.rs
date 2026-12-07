@@ -25,11 +25,13 @@
 //! into one column the stroke runs through their mean. Points far from it
 //! are not hidden: a dotted whisker reaches out to them.
 
+use std::collections::BTreeMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::{Line, View, line_style, put};
+use super::{Line, View, line_style, pile, put};
 use crate::glyphs::Look;
 
 /// Noise around the boundary between two heights would turn a level line
@@ -66,8 +68,9 @@ impl Track {
             let Some((across, down)) = view.place(point) else {
                 continue;
             };
-            if cols == 0 {
-                break;
+            // Outside the stretch that is shown.
+            if cols == 0 || !(-1e-9..=1.0 + 1e-9).contains(&across) {
+                continue;
             }
             let col = ((across * across_scale).round().max(0.0) as usize).min(cols - 1);
             let y = down * down_scale;
@@ -266,7 +269,7 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, look: Look, buf: &mu
     let mut solid: Vec<Drawn> = Vec::new();
     // A stroke under a stroke is only clutter: faint lines are left to the
     // styles that can show them as a haze.
-    for line in lines.iter().filter(|line| !line.faint) {
+    for line in lines.iter().filter(|line| !line.faint && !line.scatter) {
         let track = Track::new(line, view, cols, rows);
         let stroke = track.stroke(look, line.marker.unwrap_or(glyphs.point));
         solid.push(Drawn {
@@ -274,6 +277,46 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, look: Look, buf: &mu
             track,
             stroke,
         });
+    }
+
+    // Underneath everything, the bands: the range a group of runs spans,
+    // drawn like the whiskers, in every column from its low edge to its
+    // high one.
+    for line in lines {
+        let across_scale = (cols - 1) as f64;
+        let down_scale = (rows - 1) as f64;
+        let style = line_style(line).add_modifier(Modifier::DIM);
+        let mut previous: Option<(usize, f64, f64)> = None; // column, low edge, high edge
+        for &(x, low, high) in &line.band {
+            let (Some((across, low)), Some((_, high))) =
+                (view.place((x, low)), view.place((x, high)))
+            else {
+                continue;
+            };
+            let column = ((across * across_scale).round().max(0.0) as usize).min(cols - 1);
+            let (low, high) = (low * down_scale, high * down_scale);
+            let from = match previous {
+                Some((from, ..)) if from < column => from,
+                _ => column,
+            };
+            for col in from..=column {
+                let (a, b) = match previous {
+                    Some((start, a, b)) if start < column => {
+                        let t = (col - start) as f64 / (column - start) as f64;
+                        (a + (low - a) * t, b + (high - b) * t)
+                    }
+                    _ => (low, high),
+                };
+                let (top, bottom) = (
+                    a.min(b).round().max(0.0) as usize,
+                    a.max(b).round() as usize,
+                );
+                for row in top..=bottom.min(rows - 1) {
+                    at(col, row, glyphs.whisker, style);
+                }
+            }
+            previous = Some((column, low, high));
+        }
     }
 
     // Whiskers before any stroke, so that no line is cut by another's.
@@ -304,6 +347,26 @@ pub(super) fn draw(lines: &[Line], view: &View, plot: Rect, look: Look, buf: &mu
             for &(row, symbol) in cells {
                 at(col, row, symbol, line_style(drawn.line));
             }
+        }
+    }
+
+    // Points that stand alone: one mark each, where it falls.
+    for line in lines.iter().filter(|line| line.scatter) {
+        let mut spots: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for &point in &line.points {
+            let Some((across, down)) = view.place(point) else {
+                continue;
+            };
+            if !(-1e-9..=1.0 + 1e-9).contains(&across) || !(-0.5..=1.5).contains(&down) {
+                continue;
+            }
+            let col = ((across * (cols - 1) as f64).round().max(0.0) as usize).min(cols - 1);
+            let row = ((down * (rows - 1) as f64).round().max(0.0) as usize).min(rows - 1);
+            *spots.entry((col, row)).or_default() += 1;
+        }
+        for ((col, row), count) in spots {
+            let symbol = pile(line.marker.unwrap_or(glyphs.markers[0]), count);
+            at(col, row, symbol, line_style(line));
         }
     }
 

@@ -60,14 +60,6 @@ pub enum Agg {
     Mean,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum XChoice {
-    #[default]
-    Step,
-    /// Time since the run started
-    Time,
-}
-
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// List runs, newest first
@@ -157,6 +149,19 @@ pub struct LsArgs {
     /// Which value of each metric to show
     #[arg(long, value_enum, default_value_t = Agg::Last)]
     pub agg: Agg,
+    /// One row per group of runs that share these config keys, with the
+    /// mean and spread of each metric
+    #[arg(
+        long,
+        value_name = "KEY",
+        value_delimiter = ',',
+        conflicts_with = "across"
+    )]
+    pub group_by: Vec<String>,
+    /// One row per group of runs that differ only in these config keys,
+    /// such as seed
+    #[arg(long, value_name = "KEY", value_delimiter = ',')]
+    pub across: Vec<String>,
     /// Print JSON instead of a table
     #[arg(long)]
     pub json: bool,
@@ -173,8 +178,28 @@ pub struct ShowArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct PlotArgs {
-    /// Runs to draw, one line each [default: latest]
+    /// Runs to draw, one line each [default: latest, or every run when
+    /// grouping or filtering]
     pub runs: Vec<String>,
+    /// Draw every run of this project
+    #[arg(short, long)]
+    pub project: Option<String>,
+    /// Draw every run with this tag (repeat to require several)
+    #[arg(short, long)]
+    pub tag: Vec<String>,
+    /// One line per group of runs that share these config keys: their mean,
+    /// with the range they span behind it
+    #[arg(
+        long,
+        value_name = "KEY",
+        value_delimiter = ',',
+        conflicts_with = "across"
+    )]
+    pub group_by: Vec<String>,
+    /// One line per group of runs that differ only in these config keys,
+    /// such as seed
+    #[arg(long, value_name = "KEY", value_delimiter = ',')]
+    pub across: Vec<String>,
     /// Metrics to plot (names, words or globs) [default: all]
     #[arg(short, long, value_name = "PATTERN")]
     pub metrics: Vec<String>,
@@ -184,9 +209,19 @@ pub struct PlotArgs {
     /// Logarithmic vertical axis
     #[arg(short, long)]
     pub log: bool,
-    /// Horizontal axis
-    #[arg(short, long, value_enum, default_value_t = XChoice::Step)]
-    pub x: XChoice,
+    /// Horizontal axis: step, time, another metric, or a config key (one
+    /// point per run). Write metric:NAME or config:KEY to say which is meant
+    #[arg(short, long, default_value = "step", value_name = "WHAT")]
+    pub x: String,
+    /// Logarithmic horizontal axis
+    #[arg(long)]
+    pub log_x: bool,
+    /// Show the chart from here on the horizontal axis
+    #[arg(long, value_name = "X", allow_hyphen_values = true)]
+    pub from: Option<f64>,
+    /// Show the chart up to here on the horizontal axis
+    #[arg(long, value_name = "X", allow_hyphen_values = true)]
+    pub to: Option<f64>,
     /// Plot CPU, memory and GPU load instead of logged metrics
     #[arg(long)]
     pub system: bool,
@@ -508,6 +543,30 @@ mod tests {
             vec!["ounce", "sync", "gpu:proj", "--artifacts"],
             vec!["ounce", "sync", "--remote", "gpu:proj", "--watch"],
             vec!["ounce", "sync", "gpu:proj", "-w", "30"],
+            vec![
+                "ounce",
+                "ls",
+                "--group-by",
+                "lr,optimizer",
+                "--sort",
+                "val/loss",
+            ],
+            vec![
+                "ounce",
+                "plot",
+                "-m",
+                "val/acc",
+                "-x",
+                "config:lr",
+                "--log-x",
+            ],
+            vec!["ounce", "plot", "-x", "epoch", "--from", "2", "--to", "10"],
+            vec!["ounce", "plot", "--from", "-5"],
+            vec!["ounce", "ls", "--across", "seed", "--json"],
+            vec![
+                "ounce", "plot", "--across", "seed", "-m", "loss", "-p", "mnist", "-t", "sweep",
+            ],
+            vec!["ounce", "plot", "a", "b", "c", "--group-by", "lr"],
             vec!["ounce", "logs"],
             vec!["ounce", "output", "latest", "-f", "--stderr", "-t"],
             vec!["ounce", "logs", "-n", "5", "--json"],
@@ -544,6 +603,7 @@ mod tests {
             vec!["ounce", "plot", "--smooth", "lots"],
             vec!["ounce", "plot", "--style", "crayon"],
             vec!["ounce", "stop"],
+            vec!["ounce", "ls", "--group-by", "lr", "--across", "seed"],
             vec!["ounce", "--remote", "gpu:proj", "--dir", "/tmp/x", "ls"],
             vec!["ounce", "logs", "--stderr", "--stdout"],
             vec!["ounce", "reproduce", "--diff", "--packages"],

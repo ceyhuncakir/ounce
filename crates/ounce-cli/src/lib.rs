@@ -9,6 +9,7 @@ pub mod cli;
 mod commands;
 pub mod fmt;
 pub mod glyphs;
+pub mod groups;
 pub mod remote;
 pub mod series;
 pub mod style;

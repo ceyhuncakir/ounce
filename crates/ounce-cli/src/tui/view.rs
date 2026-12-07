@@ -606,11 +606,10 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         area.height - 1 - legend_rows,
     );
     Chart {
-        lines: &lines,
         x_axis: axis,
         log_y: app.log_y,
-        look: app.look,
         grid: true,
+        ..Chart::new(&lines, app.look)
     }
     .render(chart_area, buf);
     for (i, line) in legend.iter().take(legend_rows as usize).enumerate() {

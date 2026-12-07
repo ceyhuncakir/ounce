@@ -137,6 +137,8 @@ pub struct Glyphs {
     pub sep: &'static str,
     /// Between the dimensions of a shape.
     pub times: char,
+    /// Between a mean and the spread around it.
+    pub plus_minus: &'static str,
 
     // -- dashboard -----------------------------------------------------------
     pub running: &'static str,
@@ -185,6 +187,7 @@ const LINE: Glyphs = Glyphs {
     ellipsis: '…',
     sep: " · ",
     times: '×',
+    plus_minus: "±",
     running: "●",
     finished: "✓",
     failed: "✗",
@@ -230,6 +233,7 @@ const ASCII: Glyphs = Glyphs {
     ellipsis: '~',
     sep: " | ",
     times: 'x',
+    plus_minus: "+-",
     running: "*",
     finished: "v",
     failed: "x",
@@ -282,6 +286,7 @@ mod tests {
             text.extend(g.spark.iter().chain(g.bars).chain(g.shades));
             for s in [
                 g.sep,
+                g.plus_minus,
                 g.running,
                 g.finished,
                 g.failed,
