@@ -322,7 +322,7 @@ Logging hands values to a background thread through a bounded queue. If you log 
 - **Numbers and text only.** Scalars, events, tensor statistics, console output and files. No images, audio or tables.
 - **No sweeps.** ounce records what you run; it does not launch runs.
 - **One process per run.** One process writes a run. Other processes read.
-- **Linux first.** Every commit runs all tests on Linux. Before a release, the Linux x86-64 and macOS wheels pass the whole Python test suite, and the Linux arm64 and Windows wheels pass an end-to-end check.
+- **Linux and macOS.** Every commit runs all tests on both. Before a release, the Linux x86-64 and macOS wheels pass the whole Python test suite, and the Linux arm64 and Windows wheels pass an end-to-end check.
 - **Windows is the least proven.** The test suite itself needs `fork` and Unix signals in places and does not run there. Recorded paths can come out in two spellings. A crashed run is noticed through its heartbeat, after 30 seconds, because there is no check that its process is alive. `--remote` needs `rsync` and `ssh`.
 - **Large models.** A weight snapshot reads every parameter, about 0.4 seconds per 100 million. Keep `every` generous.
 
