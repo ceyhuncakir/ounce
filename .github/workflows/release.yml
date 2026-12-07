@@ -8,11 +8,20 @@ name: release
 #
 # The wheels use Python's stable ABI, so one wheel per platform serves every
 # Python from 3.9 up.
+#
+# GitHub's macOS runners are sometimes all taken, and a job that waits 15
+# minutes for one is dropped. `gh run rerun --failed` picks the run up again
+# later; a rehearsal can also ask for another kind of Mac:
+#   gh workflow run release -f macos=macos-15-intel
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: The macOS runner to build and try the Mac wheel on
+        default: macos-latest
 
 permissions:
   contents: read
@@ -44,7 +53,7 @@ jobs:
             emulated: true
           # One wheel for Intel and Apple silicon; tried on Apple silicon.
           - name: macos
-            runner: macos-latest
+            runner: ${{ inputs.macos || 'macos-latest' }}
             target: universal2-apple-darwin
             python: "3.13"
             tests: required
