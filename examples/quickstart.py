@@ -1,8 +1,8 @@
 """The smallest useful ounce script. Needs nothing but ounce itself.
 
-    python examples/quickstart.py
-    ounce ls
-    ounce plot -m loss
+python examples/quickstart.py
+ounce ls
+ounce plot -m loss
 """
 
 import math

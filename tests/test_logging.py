@@ -8,9 +8,8 @@ import math
 import threading
 
 import numpy as np
-import pytest
-
 import ounce
+import pytest
 from conftest import read_jsonl, read_meta, read_metrics, series
 
 
@@ -37,7 +36,7 @@ def test_all_the_ways_to_name_and_type_a_metric(start):
             "np64": np.float64(1e-300),
             "npint": np.int64(7),
             "zero_d": np.array(2.5),
-            "名前 with spaces/and \"quotes\"": 1.0,
+            '名前 with spaces/and "quotes"': 1.0,
         },
         keyword=9.0,
     )
@@ -54,7 +53,7 @@ def test_all_the_ways_to_name_and_type_a_metric(start):
         "np64": 1e-300,
         "npint": 7.0,
         "zero_d": 2.5,
-        "名前 with spaces/and \"quotes\"": 1.0,
+        '名前 with spaces/and "quotes"': 1.0,
         "keyword": 9.0,
     }
     assert second == {"only_keywords": 1.0}
@@ -65,7 +64,7 @@ def test_nan_and_infinity_are_recorded_not_lost(start):
     run = start()
     run.log({"loss": float("nan"), "up": float("inf"), "down": -math.inf, "fine": 1.0})
     run.finish()
-    (_, values), = read_metrics(run.dir)
+    ((_, values),) = read_metrics(run.dir)
     assert math.isnan(values["loss"])
     assert values["up"] == math.inf and values["down"] == -math.inf and values["fine"] == 1.0
     # The file stays valid JSON for any other tool.
@@ -74,7 +73,7 @@ def test_nan_and_infinity_are_recorded_not_lost(start):
 
 
 @pytest.mark.parametrize(
-    "bad, fragment",
+    ("bad", "fragment"),
     [
         ({"loss": "0.5"}, "cannot log 'loss': expected a number, got str"),
         ({"loss": None}, "got NoneType"),
@@ -179,7 +178,7 @@ class Hyper:
 
 
 @pytest.mark.parametrize(
-    "config, expected",
+    ("config", "expected"),
     [
         ({"lr": 0.1, "nested": {"a": [1, 2]}}, {"lr": 0.1, "nested": {"a": [1, 2]}}),
         (argparse.Namespace(lr=0.1, name="x"), {"lr": 0.1, "name": "x"}),
@@ -189,7 +188,9 @@ class Hyper:
 )
 def test_config_accepts_the_shapes_configs_come_in(start, config, expected):
     run = start(config=config)
-    assert dict(run.config) == {k: (tuple(v) if isinstance(v, list) and isinstance(config, Hyper) else v) for k, v in expected.items()}
+    assert dict(run.config) == {
+        k: (tuple(v) if isinstance(v, list) and isinstance(config, Hyper) else v) for k, v in expected.items()
+    }
     run.finish()
     assert read_meta(run.dir)["config"] == expected
 

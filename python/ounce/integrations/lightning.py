@@ -17,8 +17,9 @@ Works with both the ``lightning`` and the older ``pytorch_lightning`` package.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from numbers import Number
-from typing import Any, Mapping, Optional
+from typing import Any
 
 try:
     from lightning.pytorch.callbacks import Callback
@@ -51,10 +52,10 @@ class OunceLogger(Logger):
 
     def __init__(
         self,
-        project: Optional[str] = None,
+        project: str | None = None,
         *,
-        name: Optional[str] = None,
-        run: Optional[ounce.Run] = None,
+        name: str | None = None,
+        run: ounce.Run | None = None,
         **init_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -74,21 +75,24 @@ class OunceLogger(Logger):
         return self._run
 
     @property
-    def name(self) -> Optional[str]:
+    def name(self) -> str | None:
+        """The project, which is what Lightning calls an experiment's name."""
         return self._run.project if self._run is not None else self._project
 
     @property
-    def version(self) -> Optional[str]:
-        # Lightning names directories after this; the run id is unique.
+    def version(self) -> str | None:
+        """The run id. Lightning names directories after it."""
         return self._run.id if self._run is not None else None
 
     @property
-    def save_dir(self) -> Optional[str]:
+    def save_dir(self) -> str | None:
+        """The run's directory, once there is a run."""
         run_dir = self._run.dir if self._run is not None else None
         return str(run_dir) if run_dir is not None else None
 
     @rank_zero_only
     def log_hyperparams(self, params: Any = None, *args: Any, **kwargs: Any) -> None:
+        """Add the module's hyperparameters to the run's config."""
         if params is None:
             return
         values = dict(params) if isinstance(params, Mapping) else dict(vars(params))
@@ -99,47 +103,49 @@ class OunceLogger(Logger):
             config.update(values)
 
     @rank_zero_only
-    def log_metrics(self, metrics: Mapping[str, Any], step: Optional[int] = None) -> None:
+    def log_metrics(self, metrics: Mapping[str, Any], step: int | None = None) -> None:
+        """Log the numbers among ``metrics``."""
         numbers = {
-            key: value
-            for key, value in metrics.items()
-            if isinstance(value, Number) and not isinstance(value, bool)
+            key: value for key, value in metrics.items() if isinstance(value, Number) and not isinstance(value, bool)
         }
         if numbers:
             self.experiment.log(numbers, step=step)
 
     @rank_zero_only
     def save(self) -> None:
+        """Write what was logged so far to disk."""
         if self._run is not None:
             self._run.flush()
 
     @rank_zero_only
     def finalize(self, status: str) -> None:
-        # Called after every fit, validate and test: not the end of the run.
+        """Flush. Called after every fit, validate and test, so not the end of the run."""
         if self._run is not None:
             self._run.flush()
 
 
 class OunceCallback(Callback):
-    """Tells the run how long training will take, and stops training when
-    ``ounce stop`` asks for it.
+    """Tells the run how long training will take, and stops it on ``ounce stop``.
 
     Uses the run of the trainer's :class:`OunceLogger` if it has one, else
     ``run``, else the current run.
     """
 
-    def __init__(self, run: Optional[ounce.Run] = None) -> None:
+    def __init__(self, run: ounce.Run | None = None) -> None:
         self._given = run
 
-    def _run_of(self, trainer: Any) -> Optional[ounce.Run]:
+    def _run_of(self, trainer: Any) -> ounce.Run | None:
         if self._given is not None:
             return self._given
         for logger in getattr(trainer, "loggers", None) or []:
             if isinstance(logger, OunceLogger):
-                return logger.experiment
-        return ounce.run
+                run: ounce.Run = logger.experiment
+                return run
+        current: ounce.Run | None = ounce.run
+        return current
 
     def on_train_start(self, trainer: Any, pl_module: Any) -> None:
+        """Tell the run how many steps training will take."""
         if not trainer.is_global_zero:
             return
         run = self._run_of(trainer)
@@ -151,6 +157,7 @@ class OunceCallback(Callback):
             run.total_steps = int(total)
 
     def on_train_batch_end(self, trainer: Any, pl_module: Any, *args: Any, **kwargs: Any) -> None:
+        """End training if ``ounce stop`` asked for it."""
         if not trainer.is_global_zero:
             return
         run = self._run_of(trainer)

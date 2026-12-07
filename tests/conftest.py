@@ -12,15 +12,22 @@ import sys
 import textwrap
 from pathlib import Path
 
-import pytest
-
 import ounce
+import pytest
 
 
 @pytest.fixture(autouse=True)
 def _no_leftover_run(monkeypatch):
     """Every test starts and ends without a current run or stray settings."""
-    for name in ("OUNCE_DIR", "OUNCE_MODE", "OUNCE_PROJECT", "OUNCE_QUIET", "OUNCE_CONSOLE", "OUNCE_STYLE", "OUNCE_REMOTE"):
+    for name in (
+        "OUNCE_DIR",
+        "OUNCE_MODE",
+        "OUNCE_PROJECT",
+        "OUNCE_QUIET",
+        "OUNCE_CONSOLE",
+        "OUNCE_STYLE",
+        "OUNCE_REMOTE",
+    ):
         monkeypatch.delenv(name, raising=False)
     ounce.finish()
     yield

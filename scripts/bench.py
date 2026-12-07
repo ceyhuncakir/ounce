@@ -34,7 +34,9 @@ def timed(label: str, command: list[str]) -> float:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--steps", type=int, default=1_000_000)
-    parser.add_argument("--dir", type=Path, default=None, help="where to put the store (default: a temporary directory)")
+    parser.add_argument(
+        "--dir", type=Path, default=None, help="where to put the store (default: a temporary directory)"
+    )
     parser.add_argument("--ounce", default=None, help="path to a native ounce binary to time as well")
     args = parser.parse_args()
 
@@ -46,7 +48,7 @@ def main() -> None:
     # What the loop costs with no logging at all.
     started = time.perf_counter()
     for step in range(steps):
-        values = {"train/loss": step * 0.5, "train/acc": step * 0.25, "lr": 1e-3}
+        _ = {"train/loss": step * 0.5, "train/acc": step * 0.25, "lr": 1e-3}
     loop = time.perf_counter() - started
 
     run = ounce.init("bench", dir=store, quiet=True, system_interval=0, capture_git=False)
@@ -68,7 +70,8 @@ def main() -> None:
     size = (run.dir / "metrics.jsonl").stat().st_size
     per_call = (logging - loop) / steps * 1e9
     print(f"{steps:,} calls to run.log with three metrics")
-    print(f"  per call                           {per_call:8.0f} ns   ({steps / logging / 1e6:.2f} M calls/s including the loop)")
+    rate = steps / logging / 1e6
+    print(f"  per call                           {per_call:8.0f} ns   ({rate:.2f} M calls/s including the loop)")
     print(f"  per call, mode='disabled'          {(off - loop) / steps * 1e9:8.0f} ns")
     print(f"  finish() waited for the writer     {draining * 1000:8.1f} ms")
     print(f"  metrics.jsonl                      {size / 1e6:8.1f} MB  ({size / steps:.0f} bytes per call)")
@@ -76,9 +79,9 @@ def main() -> None:
     commands = {"python -m ounce": [sys.executable, "-m", "ounce"]}
     if args.ounce:
         commands["native ounce"] = [args.ounce]
-    for name, base in commands.items():
+    for name, command in commands.items():
         print(f"reading it back with {name}")
-        base = [*base, "--dir", str(store)]
+        base = [*command, "--dir", str(store)]
         timed("ls", [*base, "ls"])
         timed("show (reads every point)", [*base, "show"])
         timed("plot -m train/loss", [*base, "plot", "-m", "train/loss"])

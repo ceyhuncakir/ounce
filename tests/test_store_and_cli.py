@@ -7,9 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 import ounce
+import pytest
 from conftest import cli, listed, read_meta, run_script
 
 
@@ -54,7 +53,10 @@ def test_git_state_is_recorded(tmp_path):
     def git(*args: str) -> str:
         return subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
-            cwd=tmp_path, capture_output=True, text=True, check=True,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
         ).stdout.strip()
 
     git("init", "-q", "-b", "trunk")
@@ -71,14 +73,21 @@ def test_git_state_is_recorded(tmp_path):
     """
     clean = Path(run_script(script, tmp_path).stdout.strip())
     assert read_meta(clean)["git"] == {
-        "commit": commit, "branch": "trunk", "dirty": False, "root": str(tmp_path.resolve()),
+        "commit": commit,
+        "branch": "trunk",
+        "dirty": False,
+        "root": str(tmp_path.resolve()),
     }
     assert git("status", "--porcelain") == "", "the store ignores itself"
 
     (tmp_path / "train.py").write_text("print('v2')\n")
     dirty = Path(run_script(script, tmp_path).stdout.strip())
     assert read_meta(dirty)["git"] == {
-        "commit": commit, "branch": "trunk", "dirty": True, "root": str(tmp_path.resolve()), "patch": True,
+        "commit": commit,
+        "branch": "trunk",
+        "dirty": True,
+        "root": str(tmp_path.resolve()),
+        "patch": True,
     }
     assert "+print('v2')" in (dirty / "code.diff").read_text()
 
@@ -133,7 +142,14 @@ def test_the_command_is_installed_with_the_package(start, store):
 def test_public_names_exist_and_are_documented():
     for name in ounce.__all__:
         assert hasattr(ounce, name), name
-    for function in (ounce.init, ounce.log, ounce.Run.log, ounce.Run.watch, ounce.Run.log_artifact, ounce.Run.log_weights):
+    for function in (
+        ounce.init,
+        ounce.log,
+        ounce.Run.log,
+        ounce.Run.watch,
+        ounce.Run.log_artifact,
+        ounce.Run.log_weights,
+    ):
         assert function.__doc__ and len(function.__doc__) > 40
     assert (Path(ounce.__file__).parent / "py.typed").exists()
     assert issubclass(ounce.Error, Exception)

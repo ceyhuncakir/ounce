@@ -18,8 +18,10 @@ live dashboard ``ounce ui``. There is no server and nothing to sign in to.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import dataclasses
 import json
+import math
 import os
 import platform
 import sys
@@ -27,8 +29,12 @@ import threading
 import time
 import traceback as _traceback
 import weakref
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Union
+
+if TYPE_CHECKING:
+    from types import TracebackType
 
 from . import _ounce
 from ._ounce import Error, __version__
@@ -56,18 +62,30 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 # Libraries whose version is worth recording when the script already uses them.
 _KNOWN_LIBRARIES = (
-    "torch", "numpy", "jax", "flax", "tensorflow", "keras", "transformers",
-    "lightning", "pytorch_lightning", "sklearn", "xgboost", "lightgbm", "mlx",
+    "torch",
+    "numpy",
+    "jax",
+    "flax",
+    "tensorflow",
+    "keras",
+    "transformers",
+    "lightning",
+    "pytorch_lightning",
+    "sklearn",
+    "xgboost",
+    "lightgbm",
+    "mlx",
 )
 
-_active: Optional["Run"] = None
-_live: "weakref.WeakSet[Run]" = weakref.WeakSet()
+_active: Run | None = None
+_live: weakref.WeakSet[Run] = weakref.WeakSet()
 _hooks_installed = False
 
 
 # ---------------------------------------------------------------------------
 # Turning Python values into JSON
 # ---------------------------------------------------------------------------
+
 
 def _json_default(value: Any) -> Any:
     """Make the things people put in configs serialisable.
@@ -77,7 +95,8 @@ def _json_default(value: Any) -> Any:
     """
     if isinstance(value, type):
         return f"{value.__module__}.{value.__qualname__}"  # a class, such as a dtype
-    try:
+    # Whatever a value's own methods raise, the fallback below still applies.
+    with contextlib.suppress(Exception):
         item = getattr(value, "item", None)
         if callable(item) and getattr(value, "shape", None) in ((), (1,)):
             return item()  # NumPy and tensor scalars
@@ -88,14 +107,12 @@ def _json_default(value: Any) -> Any:
             return sorted(value, key=repr)
         if isinstance(value, os.PathLike):
             return os.fspath(value)
-        if dataclasses.is_dataclass(value):
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
             return dataclasses.asdict(value)
         if isinstance(value, Mapping):
             return dict(value)
         if isinstance(value, bytes):
             return value.decode("utf-8", "replace")
-    except Exception:
-        pass
     return str(value)
 
 
@@ -108,7 +125,7 @@ def _dumps(value: Any) -> str:
 
 
 def _finite(value: Any) -> Any:
-    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+    if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
         return {k: _finite(v) for k, v in value.items()}
@@ -117,9 +134,12 @@ def _finite(value: Any) -> Any:
     return value
 
 
-def _as_mapping(value: Any, what: str) -> dict:
-    """Accept the shapes configs come in: dict, argparse.Namespace,
-    dataclass, anything with a mapping interface."""
+def _as_mapping(value: Any, what: str) -> dict[str, Any]:
+    """Accept the shapes configs come in.
+
+    A dict, an ``argparse.Namespace``, a dataclass, or anything with a
+    mapping interface or plain attributes.
+    """
     if value is None:
         return {}
     if isinstance(value, Mapping):
@@ -139,7 +159,8 @@ def _as_mapping(value: Any, what: str) -> dict:
 # Config and summary
 # ---------------------------------------------------------------------------
 
-class Config(dict):
+
+class Config(dict[str, Any]):
     """A dict that saves itself to the run whenever it changes.
 
     Top-level keys can also be read and written as attributes::
@@ -154,7 +175,7 @@ class Config(dict):
 
     __slots__ = ("_save",)
 
-    def __init__(self, values: Mapping[str, Any], save: Any) -> None:
+    def __init__(self, values: Mapping[str, Any], save: Callable[[str], None]) -> None:
         super().__init__(values)
         object.__setattr__(self, "_save", save)
 
@@ -185,40 +206,44 @@ class Config(dict):
         super().__delitem__(key)
         self.save()
 
-    def update(self, *args: Any, **kwargs: Any) -> None:  # type: ignore[override]
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        """Merge in a mapping, an object with attributes, or keyword arguments, and save."""
         if len(args) > 1:
             raise TypeError(f"update expected at most 1 argument, got {len(args)}")
         if args:
             source = args[0]
             if not isinstance(source, Mapping) and not hasattr(source, "keys"):
-                try:
+                # Pairs and the like are left to dict.update.
+                with contextlib.suppress(TypeError):
                     source = _as_mapping(source, "config")
-                except TypeError:
-                    pass  # leave pairs and the like to dict.update
             super().update(source)
         super().update(**kwargs)
         self.save()
 
     def setdefault(self, key: str, default: Any = None) -> Any:
+        """Return the value of ``key``, setting and saving ``default`` first if it is missing."""
         if key not in self:
             self[key] = default
         return self[key]
 
     def pop(self, *args: Any) -> Any:
+        """Remove a key and save. Like ``dict.pop``."""
         value = super().pop(*args)
         self.save()
         return value
 
-    def popitem(self) -> tuple:
+    def popitem(self) -> tuple[str, Any]:
+        """Remove the last key and save. Like ``dict.popitem``."""
         item = super().popitem()
         self.save()
         return item
 
     def clear(self) -> None:
+        """Remove everything and save."""
         super().clear()
         self.save()
 
-    def __ior__(self, other: Any) -> "Config":  # type: ignore[override,misc]
+    def __ior__(self, other: Any) -> Config:  # type: ignore[override,misc]
         self.update(other)
         return self
 
@@ -227,9 +252,21 @@ class Config(dict):
 # Tensors
 # ---------------------------------------------------------------------------
 
-def _tensor_payload(value: Any) -> tuple:
-    """Return (bytes, dtype, shape) for anything array-like, as little-endian
-    float32 or float64."""
+
+def _numpy() -> Any:
+    """NumPy, if it is installed."""
+    try:
+        import numpy
+    except ImportError:
+        return None
+    return numpy
+
+
+def _tensor_payload(value: Any) -> tuple[bytes, str, list[int]]:
+    """Return (bytes, dtype, shape) for anything array-like.
+
+    The bytes are little-endian float32 or float64.
+    """
     # PyTorch, or anything shaped like it.
     if hasattr(value, "detach") and hasattr(value, "cpu"):
         tensor = value.detach()
@@ -241,11 +278,7 @@ def _tensor_payload(value: Any) -> tuple:
     elif hasattr(value, "numpy") and callable(value.numpy) and not hasattr(value, "__array__"):
         value = value.numpy()  # TensorFlow eager tensors
 
-    try:
-        import numpy as np
-    except ImportError:
-        np = None
-
+    np = _numpy()
     if np is not None:
         array = np.asarray(value)
         # Doubles stay doubles, whatever their byte order; everything else
@@ -273,7 +306,7 @@ def _tensor_payload(value: Any) -> tuple:
     return values.tobytes(), "float64", [len(values)]
 
 
-def _named_tensors(model: Any, grads: bool) -> Iterator[tuple]:
+def _named_tensors(model: Any, grads: bool) -> Iterator[tuple[str, str, Any]]:
     """Yield (name, kind, tensor) for a model or a mapping of arrays."""
     named_parameters = getattr(model, "named_parameters", None)
     if callable(named_parameters):
@@ -284,7 +317,7 @@ def _named_tensors(model: Any, grads: bool) -> Iterator[tuple]:
                 yield name, "grad", grad
         return
     if isinstance(model, Mapping):
-        stack = [("", model)]
+        stack: list[tuple[str, Mapping[Any, Any]]] = [("", model)]
         while stack:
             prefix, mapping = stack.pop()
             for key, value in mapping.items():
@@ -295,14 +328,14 @@ def _named_tensors(model: Any, grads: bool) -> Iterator[tuple]:
                     yield name, "weight", value
         return
     raise TypeError(
-        "expected a model with named_parameters() or a mapping of names to arrays, "
-        f"got {type(model).__name__}"
+        f"expected a model with named_parameters() or a mapping of names to arrays, got {type(model).__name__}"
     )
 
 
 # ---------------------------------------------------------------------------
 # Artifacts
 # ---------------------------------------------------------------------------
+
 
 @dataclasses.dataclass(frozen=True)
 class Artifact:
@@ -319,19 +352,20 @@ class Artifact:
     #: Where the files came from.
     source: str
     #: Relative path, SHA-256 and size of each file.
-    files: tuple
-    aliases: tuple
-    step: Optional[int]
+    files: tuple[dict[str, Any], ...]
+    aliases: tuple[str, ...]
+    step: int | None
 
     @property
-    def sha256(self) -> Optional[str]:
+    def sha256(self) -> str | None:
         """The SHA-256 of a single-file artifact, as ``sha256sum`` prints it."""
-        return self.files[0]["sha256"] if len(self.files) == 1 else None
+        return str(self.files[0]["sha256"]) if len(self.files) == 1 else None
 
 
 # ---------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------
+
 
 class _Disabled:
     """Stands in for the native run when tracking is switched off."""
@@ -351,35 +385,45 @@ class _Disabled:
         return False
 
     @property
-    def step(self) -> Optional[int]:
+    def step(self) -> int | None:
         return self._step if self._step >= 0 else None
 
-    def log(self, data: dict, step: Optional[int] = None) -> int:
+    def log(self, data: Mapping[str, Any], step: int | None = None) -> int:
         self._step = self._step + 1 if step is None else int(step)
         return self._step
 
     def log_artifact(self, path: Any, name: Any = None, kind: str = "file", *args: Any, **kwargs: Any) -> str:
         path = Path(path)
-        return json.dumps({
-            "name": name or path.name, "version": 0, "kind": kind, "size": 0, "digest": "",
-            "stored": False, "source": str(path), "files": [], "aliases": [], "s": None,
-        })
+        return json.dumps(
+            {
+                "name": name or path.name,
+                "version": 0,
+                "kind": kind,
+                "size": 0,
+                "digest": "",
+                "stored": False,
+                "source": str(path),
+                "files": [],
+                "aliases": [],
+                "s": None,
+            }
+        )
 
     def __getattr__(self, name: str) -> Any:
         return lambda *args, **kwargs: None
 
 
 class _Tee:
-    """Stands in for ``sys.stdout`` or ``sys.stderr`` while a run records
-    what the program prints: everything goes on to the real stream, and the
-    run gets a copy.
+    """Stands in for ``sys.stdout`` or ``sys.stderr`` while a run records output.
+
+    Everything goes on to the real stream, and the run gets a copy.
 
     Only ``write`` is its own. Everything else (``flush``, ``isatty``,
     ``fileno``, ``encoding``) is the real stream's, so progress bars and
     colours behave as they would without it.
     """
 
-    def __init__(self, stream: Any, sink: Any) -> None:
+    def __init__(self, stream: Any, sink: Callable[[str], None] | None) -> None:
         self._stream = stream
         self._sink = sink
 
@@ -387,10 +431,9 @@ class _Tee:
         written = self._stream.write(text)
         sink = self._sink
         if sink is not None and text:
-            try:
+            # Recording must never break printing.
+            with contextlib.suppress(Exception):
                 sink(text if isinstance(text, str) else bytes(text).decode("utf-8", "replace"))
-            except Exception:
-                pass  # recording must never break printing
         return written
 
     def writelines(self, lines: Iterable[Any]) -> None:
@@ -404,21 +447,23 @@ class _Tee:
         return iter(self._stream)
 
 
-def _capture_console(raw: Any) -> list:
-    """Start copying what is printed to ``raw``. Returns what
-    :func:`_release_console` needs to undo it."""
-    tees = []
+def _capture_console(raw: _ounce.Run) -> list[tuple[str, _Tee]]:
+    """Start copying what is printed to ``raw``.
+
+    Returns what :func:`_release_console` needs to undo it.
+    """
+    tees: list[tuple[str, _Tee]] = []
     for name, err in (("stdout", False), ("stderr", True)):
         stream = getattr(sys, name, None)
         if stream is None or not hasattr(stream, "write"):
             continue  # a windowed program has no console at all
-        tee = _Tee(stream, lambda text, err=err: raw.write_output(err, text))
+        tee = _Tee(stream, lambda text, err=err: raw.write_output(err, text))  # type: ignore[misc]
         setattr(sys, name, tee)
         tees.append((name, tee))
     return tees
 
 
-def _release_console(tees: list) -> None:
+def _release_console(tees: list[tuple[str, _Tee]]) -> None:
     for name, tee in tees:
         tee._sink = None
         # Something else may have wrapped the stream since; then the tee
@@ -428,15 +473,17 @@ def _release_console(tees: list) -> None:
 
 
 def _installed_packages() -> str:
-    """Every installed distribution as ``name==version``, one per line: what
-    ``pip install -r`` needs to bring the same versions back."""
+    """List every installed distribution as ``name==version``, one per line.
+
+    That is what ``pip install -r`` needs to bring the same versions back.
+    """
     from importlib import metadata
 
-    found = {}
+    found: dict[str, str] = {}
     for dist in metadata.distributions():
         try:
             name, version = dist.metadata["Name"], dist.version
-        except Exception:
+        except Exception:  # noqa: BLE001 - one broken package must not cost the list
             continue
         if name and version:
             found.setdefault(name.lower().replace("_", "-"), f"{name}=={version}")
@@ -449,21 +496,21 @@ class _Watch:
     every: int
     grads: bool
     bins: int
-    last: Optional[int] = None
+    last: int | None = None
 
 
 class Run:
     """An experiment being recorded. Create one with :func:`ounce.init`."""
 
-    def __init__(self, raw: Any, config: Mapping[str, Any], quiet: bool) -> None:
+    def __init__(self, raw: _ounce.Run | _Disabled, config: Mapping[str, Any], quiet: bool) -> None:
         self._raw = raw
         self._quiet = quiet
-        self._watched: list = []
+        self._watched: list[_Watch] = []
         self._finished = False
         self._started = time.time()
-        self._tees: list = []
-        self._packages: Optional[threading.Thread] = None
-        self._total_steps: Optional[int] = None
+        self._tees: list[tuple[str, _Tee]] = []
+        self._packages: threading.Thread | None = None
+        self._total_steps: int | None = None
         self._told_to_stop = False
         self.config = Config(config, raw.set_config)
         self.summary = Config({}, raw.set_summary)
@@ -472,35 +519,41 @@ class Run:
 
     @property
     def id(self) -> str:
+        """The run's unique id, which is also the name of its directory."""
         return self._raw.id
 
     @property
     def name(self) -> str:
+        """The run's display name."""
         return self._raw.name
 
     @property
     def project(self) -> str:
+        """The project the run belongs to."""
         return self._raw.project
 
     @property
-    def dir(self) -> Optional[Path]:
+    def dir(self) -> Path | None:
         """The directory holding this run's files."""
         return Path(self._raw.dir) if self._raw.dir is not None else None
 
     @property
-    def step(self) -> Optional[int]:
+    def step(self) -> int | None:
         """Step of the most recent :meth:`log`, or ``None`` before the first."""
         return self._raw.step
 
     @property
     def disabled(self) -> bool:
+        """Whether tracking is switched off, so that nothing is recorded."""
         return isinstance(self._raw, _Disabled)
 
     @property
-    def total_steps(self) -> Optional[int]:
-        """How many steps the run means to take. With it, ``ounce ls`` and
-        the dashboard show how far along the run is and when it will be
-        done. Can be set, or corrected, at any time."""
+    def total_steps(self) -> int | None:
+        """How many steps the run means to take.
+
+        With it, ``ounce ls`` and the dashboard show how far along the run is
+        and when it will be done. Can be set, or corrected, at any time.
+        """
         return self._total_steps
 
     @total_steps.setter
@@ -534,9 +587,8 @@ class Run:
         return False
 
     @property
-    def stop_reason(self) -> Optional[str]:
-        """The reason given to ``ounce stop``, or ``None`` if nobody asked
-        the run to stop."""
+    def stop_reason(self) -> str | None:
+        """The reason given to ``ounce stop``, or ``None`` if nobody asked."""
         return self._raw.stop_reason
 
     def __repr__(self) -> str:
@@ -544,7 +596,7 @@ class Run:
 
     # -- logging ------------------------------------------------------------
 
-    def log(self, data: Optional[Mapping[str, Any]] = None, step: Optional[int] = None, **metrics: Any) -> int:
+    def log(self, data: Mapping[str, Any] | None = None, step: int | None = None, **metrics: Any) -> int:
         """Log numbers at a step and return the step.
 
         ``data`` maps metric names to numbers: Python or NumPy numbers, or
@@ -567,9 +619,9 @@ class Run:
         return used
 
     def event(self, message: str, level: str = "info", **fields: Any) -> None:
-        """Record that something happened: an epoch ended, a checkpoint was
-        written, the learning rate changed.
+        """Record that something happened.
 
+        An epoch ended, a checkpoint was written, the learning rate changed.
         ``level`` is ``debug``, ``info``, ``warn`` or ``error``. Keyword
         arguments are stored with the event as structured fields.
         """
@@ -579,30 +631,33 @@ class Run:
         self,
         name: str,
         values: Any,
-        step: Optional[int] = None,
+        step: int | None = None,
         kind: str = "values",
         bins: int = 64,
     ) -> None:
-        """Record the distribution of an array: its range, mean, spread,
-        norm and a histogram. The array itself is not stored."""
+        """Record the distribution of an array.
+
+        Its range, mean, spread, norm and a histogram are kept; the array
+        itself is not stored.
+        """
         data, dtype, shape = _tensor_payload(values)
         self._raw.log_tensor(str(name), kind, data, dtype, shape, step, bins)
 
     def log_weights(
         self,
         model: Any,
-        step: Optional[int] = None,
+        step: int | None = None,
         grads: bool = True,
         bins: int = 64,
         prefix: str = "",
     ) -> int:
-        """Record the distribution of every parameter of ``model``, and of
-        its gradient when it has one.
+        """Record the distribution of every parameter of ``model``.
 
-        ``model`` is a PyTorch module (anything with ``named_parameters()``)
-        or a mapping from names to arrays, nested or flat. Returns how many
-        tensors were recorded. Call it right after ``optimizer.step()``,
-        before the gradients are cleared, to capture them too.
+        Gradients are recorded too, where a parameter has one. ``model`` is a
+        PyTorch module (anything with ``named_parameters()``) or a mapping
+        from names to arrays, nested or flat. Returns how many tensors were
+        recorded. Call it right after ``optimizer.step()``, before the
+        gradients are cleared, to capture them too.
         """
         count = 0
         for name, kind, tensor in _named_tensors(model, grads):
@@ -637,12 +692,12 @@ class Run:
     def log_artifact(
         self,
         path: PathLike,
-        name: Optional[str] = None,
+        name: str | None = None,
         kind: str = "file",
         aliases: Iterable[str] = (),
-        metadata: Optional[Mapping[str, Any]] = None,
+        metadata: Mapping[str, Any] | None = None,
         copy: bool = True,
-        step: Optional[int] = None,
+        step: int | None = None,
     ) -> Artifact:
         """Attach a file or directory as a new version of an artifact.
 
@@ -683,9 +738,11 @@ class Run:
     # -- metadata -----------------------------------------------------------
 
     def set_tags(self, tags: Iterable[str]) -> None:
+        """Replace the run's tags."""
         self._raw.set_tags([str(t) for t in ([tags] if isinstance(tags, str) else tags)])
 
     def set_notes(self, notes: str) -> None:
+        """Replace the run's notes."""
         self._raw.set_notes(str(notes))
 
     # -- lifecycle ----------------------------------------------------------
@@ -694,10 +751,13 @@ class Run:
         """Wait until everything logged so far is on disk."""
         self._raw.flush()
 
-    def finish(self, status: str = "finished", error: Optional[str] = None) -> None:
-        """End the run. ``status`` is ``finished``, ``failed`` or
-        ``interrupted``. Called for you when the script exits, and when a
-        ``with`` block ends. Calling it again does nothing."""
+    def finish(self, status: str = "finished", error: str | None = None) -> None:
+        """End the run.
+
+        ``status`` is ``finished``, ``failed`` or ``interrupted``. Called for
+        you when the script exits, and when a ``with`` block ends. Calling it
+        again does nothing.
+        """
         global _active
         if self._finished:
             return
@@ -724,10 +784,15 @@ class Run:
                 how = "stopped" if status == "finished" and self._told_to_stop else status
                 _say(f"{self.name} {how} after {_duration(time.time() - self._started)}{steps} · ounce show {self.id}")
 
-    def __enter__(self) -> "Run":
+    def __enter__(self) -> Run:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         if exc_type is None:
             self.finish()
         elif issubclass(exc_type, KeyboardInterrupt):
@@ -736,17 +801,16 @@ class Run:
             if self._tees:
                 # Python prints the traceback after this block has ended and
                 # the recording with it, so it is put on record here.
-                try:
+                with contextlib.suppress(Exception):
                     text = "".join(_traceback.format_exception(exc_type, exc, traceback))
                     self._raw.write_output(True, text)
-                except Exception:
-                    pass
             self.finish("failed", _describe(exc_type, exc))
 
 
 # ---------------------------------------------------------------------------
 # Process-wide behaviour
 # ---------------------------------------------------------------------------
+
 
 def _say(message: str) -> None:
     print(f"ounce: {message}", file=sys.stderr, flush=True)
@@ -761,20 +825,20 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
 
 
-def _describe(exc_type: Any, exc: Any) -> str:
+def _describe(exc_type: type[BaseException], exc: BaseException | None) -> str:
     text = f"{exc_type.__name__}: {exc}" if str(exc) else exc_type.__name__
     return text[:2000]
 
 
-def _finish_all(status: str = "finished", error: Optional[str] = None) -> None:
+def _finish_all(status: str = "finished", error: str | None = None) -> None:
     for run in list(_live):
         try:
             run.finish(status, error)
-        except Exception as problem:  # the script is ending; report, do not mask
+        except Exception as problem:  # noqa: BLE001, PERF203 - the script is ending: report, do not mask
             _say(f"could not close {run.name}: {problem}")
 
 
-def _excepthook(exc_type: Any, exc: Any, traceback: Any) -> None:
+def _excepthook(exc_type: type[BaseException], exc: BaseException, traceback: TracebackType | None) -> None:
     # An uncaught exception ends the script. Let the traceback be printed
     # first, while what is printed is still being recorded; then record why
     # the runs ended, before atexit would mark them as finished.
@@ -792,10 +856,8 @@ def _after_fork_in_child() -> None:
     # The run belongs to the parent; the child's copies must stay silent.
     global _active
     for run in list(_live):
-        try:
+        with contextlib.suppress(Exception):
             run._raw.detach()
-        except Exception:
-            pass
         run._finished = True
         run._watched = []
         # The streams are the child's own now: stop copying, keep printing.
@@ -821,7 +883,7 @@ def _install_hooks() -> None:
         os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-def _environment() -> dict:
+def _environment() -> dict[str, str]:
     env = {
         "python": platform.python_version(),
         "executable": sys.executable or "",
@@ -837,23 +899,23 @@ def _environment() -> dict:
 
 
 def init(
-    project: Optional[str] = None,
+    project: str | None = None,
     *,
-    name: Optional[str] = None,
+    name: str | None = None,
     config: Any = None,
-    tags: Optional[Iterable[str]] = None,
-    notes: Optional[str] = None,
-    dir: Optional[PathLike] = None,
-    id: Optional[str] = None,
-    resume: Union[bool, str] = False,
-    mode: Optional[str] = None,
-    total_steps: Optional[int] = None,
+    tags: Iterable[str] | None = None,
+    notes: str | None = None,
+    dir: PathLike | None = None,
+    id: str | None = None,
+    resume: bool | str = False,
+    mode: str | None = None,
+    total_steps: int | None = None,
     system_interval: float = 10.0,
     flush_interval: float = 0.5,
     capture_git: bool = True,
-    console: Optional[bool] = None,
+    console: bool | None = None,
     packages: bool = True,
-    quiet: Optional[bool] = None,
+    quiet: bool | None = None,
 ) -> Run:
     """Start recording a run and make it the current one.
 
@@ -959,10 +1021,9 @@ def init(
         # In the background: reading the metadata of a few hundred packages
         # is no reason to hold up the start of training.
         def record() -> None:
-            try:
+            # A list that cannot be made is a list that is missing, no more.
+            with contextlib.suppress(Exception):
                 raw.record_packages(_installed_packages())
-            except Exception:
-                pass
 
         run._packages = threading.Thread(target=record, name="ounce-packages", daemon=True)
         run._packages.start()
@@ -978,7 +1039,7 @@ def _current() -> Run:
     return _active
 
 
-def log(data: Optional[Mapping[str, Any]] = None, step: Optional[int] = None, **metrics: Any) -> int:
+def log(data: Mapping[str, Any] | None = None, step: int | None = None, **metrics: Any) -> int:
     """Log to the current run. See :meth:`Run.log`."""
     return _current().log(data, step, **metrics)
 
@@ -988,12 +1049,12 @@ def event(message: str, level: str = "info", **fields: Any) -> None:
     _current().event(message, level, **fields)
 
 
-def log_histogram(name: str, values: Any, step: Optional[int] = None, kind: str = "values", bins: int = 64) -> None:
+def log_histogram(name: str, values: Any, step: int | None = None, kind: str = "values", bins: int = 64) -> None:
     """See :meth:`Run.log_histogram`."""
     _current().log_histogram(name, values, step, kind, bins)
 
 
-def log_weights(model: Any, step: Optional[int] = None, grads: bool = True, bins: int = 64, prefix: str = "") -> int:
+def log_weights(model: Any, step: int | None = None, grads: bool = True, bins: int = 64, prefix: str = "") -> int:
     """See :meth:`Run.log_weights`."""
     return _current().log_weights(model, step, grads, bins, prefix)
 
@@ -1010,12 +1071,12 @@ def unwatch(model: Any = None) -> None:
 
 def log_artifact(
     path: PathLike,
-    name: Optional[str] = None,
+    name: str | None = None,
     kind: str = "file",
     aliases: Iterable[str] = (),
-    metadata: Optional[Mapping[str, Any]] = None,
+    metadata: Mapping[str, Any] | None = None,
     copy: bool = True,
-    step: Optional[int] = None,
+    step: int | None = None,
 ) -> Artifact:
     """See :meth:`Run.log_artifact`."""
     return _current().log_artifact(path, name, kind, aliases, metadata, copy, step)
@@ -1031,7 +1092,7 @@ def should_stop() -> bool:
     return _active is not None and _active.should_stop()
 
 
-def finish(status: str = "finished", error: Optional[str] = None) -> None:
+def finish(status: str = "finished", error: str | None = None) -> None:
     """End the current run, if there is one."""
     if _active is not None:
         _active.finish(status, error)

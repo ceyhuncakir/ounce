@@ -12,10 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
-
 import ounce
-
+import pytest
 from conftest import listed, read_jsonl, read_meta, read_metrics
 
 torch = pytest.importorskip("torch")
@@ -25,7 +23,9 @@ def stop_from_outside(store: Path, run_id: str) -> None:
     """What `ounce stop` does, from another process."""
     result = subprocess.run(
         [sys.executable, "-m", "ounce", "--dir", str(store), "stop", run_id, "-m", "test says so"],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr
 
@@ -34,9 +34,10 @@ def stop_from_outside(store: Path, run_id: str) -> None:
 # Hugging Face Trainer
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture
 def tiny_trainer(tmp_path):
-    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("transformers")
     pytest.importorskip("accelerate")
     from transformers import BertConfig, BertForSequenceClassification, Trainer, TrainingArguments
 
@@ -54,20 +55,38 @@ def tiny_trainer(tmp_path):
 
     def build(callbacks, **overrides):
         torch.manual_seed(0)
-        model = BertForSequenceClassification(BertConfig(
-            vocab_size=64, hidden_size=16, num_hidden_layers=1, num_attention_heads=2,
-            intermediate_size=32, max_position_embeddings=16, num_labels=2,
-        ))
-        settings = dict(
-            output_dir=str(tmp_path / "out"), max_steps=12, per_device_train_batch_size=4,
-            logging_steps=4, eval_strategy="steps", eval_steps=6, save_strategy="no",
-            report_to="none", use_cpu=True, disable_tqdm=True, learning_rate=3e-4,
-            dataloader_pin_memory=False,
+        model = BertForSequenceClassification(
+            BertConfig(
+                vocab_size=64,
+                hidden_size=16,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                intermediate_size=32,
+                max_position_embeddings=16,
+                num_labels=2,
+            )
         )
+        settings = {
+            "output_dir": str(tmp_path / "out"),
+            "max_steps": 12,
+            "per_device_train_batch_size": 4,
+            "logging_steps": 4,
+            "eval_strategy": "steps",
+            "eval_steps": 6,
+            "save_strategy": "no",
+            "report_to": "none",
+            "use_cpu": True,
+            "disable_tqdm": True,
+            "learning_rate": 3e-4,
+            "dataloader_pin_memory": False,
+        }
         settings.update(overrides)
         return Trainer(
-            model=model, args=TrainingArguments(**settings),
-            train_dataset=Sentences(64), eval_dataset=Sentences(8), callbacks=callbacks,
+            model=model,
+            args=TrainingArguments(**settings),
+            train_dataset=Sentences(64),
+            eval_dataset=Sentences(8),
+            callbacks=callbacks,
         )
 
     return build
@@ -76,8 +95,16 @@ def tiny_trainer(tmp_path):
 def test_a_hugging_face_trainer_is_tracked(tiny_trainer, store):
     from ounce.integrations.transformers import OunceCallback
 
-    callback = OunceCallback("sentiment", name="tiny-bert", dir=store, quiet=True, system_interval=0,
-                             capture_git=False, packages=False, tags=["hf"])
+    callback = OunceCallback(
+        "sentiment",
+        name="tiny-bert",
+        dir=store,
+        quiet=True,
+        system_interval=0,
+        capture_git=False,
+        packages=False,
+        tags=["hf"],
+    )
     trainer = tiny_trainer([callback])
     assert callback.run is None, "nothing starts until training does"
     trainer.train()
@@ -93,7 +120,10 @@ def test_a_hugging_face_trainer_is_tracked(tiny_trainer, store):
     assert meta["config"]["hidden_size"] == 16 and meta["config"]["num_hidden_layers"] == 1
 
     history = read_metrics(run.dir)
-    steps_with = lambda name: [step for step, values in history if name in values]
+
+    def steps_with(name):
+        return [step for step, values in history if name in values]
+
     assert steps_with("train/loss") == [4, 8, 12]
     assert steps_with("train/learning_rate") == [4, 8, 12]
     assert steps_with("eval/loss") == [6, 12]
@@ -112,8 +142,8 @@ def test_a_hugging_face_trainer_is_tracked(tiny_trainer, store):
 
 
 def test_a_hugging_face_trainer_joins_the_current_run_and_stops_when_asked(tiny_trainer, start, store):
-    from transformers import TrainerCallback
     from ounce.integrations.transformers import OunceCallback
+    from transformers import TrainerCallback
 
     run = start(name="mine", config={"seed": 7})
 
@@ -154,13 +184,15 @@ def test_checkpoints_become_artifacts_when_asked(tiny_trainer, start):
     from ounce.integrations.transformers import OunceCallback
 
     run = start()
-    trainer = tiny_trainer([OunceCallback(log_checkpoints=True)], max_steps=4, save_strategy="steps",
-                           save_steps=2, eval_strategy="no")
+    trainer = tiny_trainer(
+        [OunceCallback(log_checkpoints=True)], max_steps=4, save_strategy="steps", save_steps=2, eval_strategy="no"
+    )
     trainer.train()
     run.finish()
     versions = read_jsonl(run.dir / "artifacts.jsonl")
     assert [(v["name"], v["version"], v["s"], v["kind"]) for v in versions] == [
-        ("checkpoint", 0, 2, "model"), ("checkpoint", 1, 4, "model"),
+        ("checkpoint", 0, 2, "model"),
+        ("checkpoint", 1, 4, "model"),
     ]
     assert any(f["path"].endswith("model.safetensors") for f in versions[0]["files"])
 
@@ -184,6 +216,7 @@ def test_metric_names_follow_the_usual_convention():
 # ---------------------------------------------------------------------------
 # PyTorch Lightning
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def tiny_fit():
@@ -218,11 +251,17 @@ def tiny_fit():
 
     def fit(logger, callbacks=(), module=None, **overrides):
         torch.manual_seed(0)
-        settings = dict(
-            max_epochs=2, logger=logger, callbacks=list(callbacks), accelerator="cpu", devices=1,
-            enable_progress_bar=False, enable_checkpointing=False, enable_model_summary=False,
-            log_every_n_steps=1,
-        )
+        settings = {
+            "max_epochs": 2,
+            "logger": logger,
+            "callbacks": list(callbacks),
+            "accelerator": "cpu",
+            "devices": 1,
+            "enable_progress_bar": False,
+            "enable_checkpointing": False,
+            "enable_model_summary": False,
+            "log_every_n_steps": 1,
+        }
         settings.update(overrides)
         trainer = lightning.Trainer(**settings)
         trainer.fit(module or Regression(), loader(40), loader(16))
@@ -235,8 +274,9 @@ def tiny_fit():
 def test_lightning_training_is_tracked(tiny_fit, store):
     from ounce.integrations.lightning import OunceCallback, OunceLogger
 
-    logger = OunceLogger("regression", name="line-fit", dir=store, quiet=True, system_interval=0,
-                         capture_git=False, packages=False)
+    logger = OunceLogger(
+        "regression", name="line-fit", dir=store, quiet=True, system_interval=0, capture_git=False, packages=False
+    )
     assert (logger.name, logger.version) == ("regression", None), "nothing starts until something is logged"
     trainer = tiny_fit(logger, [OunceCallback()])
     run = logger.experiment
@@ -271,8 +311,13 @@ def test_lightning_training_joins_the_current_run_and_stops_when_asked(tiny_fit,
                 stop_from_outside(store, run.id)
 
     logger = OunceLogger()
-    trainer = tiny_fit(logger, [AskToStop(), OunceCallback()], module=tiny_fit.Regression(slow=0.02),
-                       max_epochs=2000, limit_val_batches=0)
+    trainer = tiny_fit(
+        logger,
+        [AskToStop(), OunceCallback()],
+        module=tiny_fit.Regression(slow=0.02),
+        max_epochs=2000,
+        limit_val_batches=0,
+    )
     assert logger.experiment is run
     assert 3 <= trainer.global_step < 10_000, "ended long before its two thousand epochs"
     assert run.stop_reason == "test says so"

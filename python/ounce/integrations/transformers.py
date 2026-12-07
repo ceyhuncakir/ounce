@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 from numbers import Number
-from typing import Any, Optional
+from typing import Any
 
 from transformers import TrainerCallback
 
@@ -38,7 +38,7 @@ def metric_name(key: str) -> str:
     """
     for prefix in ("eval", "test"):
         if key.startswith(prefix + "_"):
-            return f"{prefix}/{key[len(prefix) + 1:]}"
+            return f"{prefix}/{key[len(prefix) + 1 :]}"
     return f"train/{key}"
 
 
@@ -65,10 +65,10 @@ class OunceCallback(TrainerCallback):
 
     def __init__(
         self,
-        project: Optional[str] = None,
+        project: str | None = None,
         *,
-        name: Optional[str] = None,
-        run: Optional[ounce.Run] = None,
+        name: str | None = None,
+        run: ounce.Run | None = None,
         log_checkpoints: bool = False,
         **init_kwargs: Any,
     ) -> None:
@@ -79,15 +79,16 @@ class OunceCallback(TrainerCallback):
         self._init_kwargs = init_kwargs
 
     @property
-    def run(self) -> Optional[ounce.Run]:
+    def run(self) -> ounce.Run | None:
         """The run being logged to, once training has begun."""
         return self._run
 
     def on_train_begin(self, args: Any, state: Any, control: Any, model: Any = None, **kwargs: Any) -> None:
+        """Start or join the run, and record the configuration and the planned steps."""
         # With several processes, one of them speaks for all.
         if not state.is_world_process_zero:
             return
-        config: dict = {}
+        config: dict[str, Any] = {}
         model_config = getattr(model, "config", None)
         if model_config is not None and hasattr(model_config, "to_dict"):
             config.update(model_config.to_dict())
@@ -111,7 +112,8 @@ class OunceCallback(TrainerCallback):
         if state.max_steps and state.max_steps > 0:
             self._run.total_steps = int(state.max_steps)
 
-    def on_log(self, args: Any, state: Any, control: Any, logs: Optional[dict] = None, **kwargs: Any) -> None:
+    def on_log(self, args: Any, state: Any, control: Any, logs: dict[str, Any] | None = None, **kwargs: Any) -> None:
+        """Log what the trainer reports."""
         if self._run is None or not state.is_world_process_zero or not logs:
             return
         metrics = {
@@ -124,10 +126,12 @@ class OunceCallback(TrainerCallback):
             self._run.log(metrics, step=state.global_step)
 
     def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+        """End training if ``ounce stop`` asked for it."""
         if self._run is not None and state.is_world_process_zero and self._run.should_stop():
             control.should_training_stop = True
 
     def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+        """Attach the checkpoint just written, when asked to."""
         if self._run is None or not self._log_checkpoints or not state.is_world_process_zero:
             return
         checkpoint = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
@@ -135,6 +139,7 @@ class OunceCallback(TrainerCallback):
             self._run.log_artifact(checkpoint, name="checkpoint", kind="model", step=state.global_step)
 
     def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+        """Record the best metric and checkpoint in the summary, and flush."""
         if self._run is None or not state.is_world_process_zero:
             return
         best = {

@@ -10,10 +10,8 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
-
 import ounce
-
+import pytest
 from conftest import cli, listed, read_jsonl, read_meta, run_script
 
 
@@ -24,6 +22,7 @@ def output_of(run_dir: Path) -> list:
 # ---------------------------------------------------------------------------
 # Printed output
 # ---------------------------------------------------------------------------
+
 
 def test_what_the_program_prints_is_kept(start, capsys):
     before = (sys.stdout, sys.stderr)
@@ -153,10 +152,9 @@ def test_a_crash_leaves_its_traceback_in_the_output(tmp_path):
 
 
 def test_a_with_block_keeps_its_traceback_too(start):
-    with pytest.raises(RuntimeError):
-        with start() as run:
-            print("inside")
-            raise RuntimeError("gave up")
+    with pytest.raises(RuntimeError), start() as run:
+        print("inside")
+        raise RuntimeError("gave up")
     lines = output_of(run.dir)
     assert lines[0] == (False, "inside")
     assert (True, "Traceback (most recent call last):") in lines
@@ -233,6 +231,7 @@ def test_logs_says_when_there_is_nothing(start, store):
 # Progress
 # ---------------------------------------------------------------------------
 
+
 def test_a_total_gives_progress_speed_and_time_left(start, store):
     run = start(total_steps=200, flush_interval=0.01)
     assert run.total_steps == 200
@@ -301,7 +300,10 @@ def test_a_run_stops_cleanly_when_asked(tmp_path, store):
     script = LOOP.format(name="patient", check="run.should_stop()")
     process = subprocess.Popen(
         [sys.executable, "-c", __import__("textwrap").dedent(script)],
-        cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         env={k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")},
     )
     try:
@@ -334,7 +336,10 @@ def test_a_program_that_never_asks_is_not_stopped(tmp_path, store):
     script = LOOP.format(name="deaf", check="step >= 150")
     process = subprocess.Popen(
         [sys.executable, "-c", __import__("textwrap").dedent(script)],
-        cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         env={k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")},
     )
     try:
@@ -344,7 +349,7 @@ def test_a_program_that_never_asks_is_not_stopped(tmp_path, store):
         assert "asked to stop" in cli(store, "show", "deaf").stdout
         waited = cli(store, "stop", "deaf", "--wait", "--timeout", "1")
         assert waited.returncode == 1 and "still running after 1.0s: deaf" in waited.stderr
-        out, _ = process.communicate(timeout=60)
+        process.communicate(timeout=60)
     finally:
         process.kill()
     assert process.returncode == 0
@@ -366,11 +371,24 @@ def test_stop_and_progress_when_tracking_is_off():
 # Getting the code and the packages back
 # ---------------------------------------------------------------------------
 
+
 def git(cwd: Path, *args: str) -> str:
     result = subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-         "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false", *args],
-        cwd=cwd, capture_output=True, text=True,
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
@@ -395,8 +413,9 @@ def test_reproduce_brings_back_code_packages_and_command(tmp_path):
     (repo / "train.py").write_text(TRAIN.replace("LR", "0.003"))
     (repo / "scratch notes.txt").write_text("untracked\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")}
-    ran = subprocess.run([sys.executable, "train.py", "--epochs", "3", "two words"], cwd=repo, env=env,
-                         capture_output=True, text=True)
+    ran = subprocess.run(
+        [sys.executable, "train.py", "--epochs", "3", "two words"], cwd=repo, env=env, capture_output=True, text=True
+    )
     assert ran.returncode == 0, ran.stderr
 
     store = repo / ".ounce"
@@ -461,8 +480,9 @@ def test_a_script_started_from_elsewhere_still_records_its_code(tmp_path):
     elsewhere = tmp_path / "scratch"
     elsewhere.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")}
-    ran = subprocess.run([sys.executable, str(repo / "train.py")], cwd=elsewhere, env=env,
-                         capture_output=True, text=True)
+    ran = subprocess.run(
+        [sys.executable, str(repo / "train.py")], cwd=elsewhere, env=env, capture_output=True, text=True
+    )
     assert ran.returncode == 0, ran.stderr
     (run_dir,) = (elsewhere / ".ounce" / "runs").iterdir()
     meta = read_meta(run_dir)

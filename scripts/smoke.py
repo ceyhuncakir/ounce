@@ -69,7 +69,12 @@ def main() -> None:
     def ounce(*args: str, ok: bool = True) -> str:
         result = subprocess.run(
             [sys.executable, "-m", "ounce", "--color", "never", *args],
-            cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120,
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
         )
         if ok and result.returncode != 0:
             fail(f"ounce {' '.join(args)} exited with {result.returncode}:\n{result.stdout}\n{result.stderr}")
@@ -80,9 +85,14 @@ def main() -> None:
 
     # A whole run, in a process of its own.
     (work / "train.py").write_text(TRAIN)
-    trained = subprocess.run([sys.executable, "train.py"], cwd=work, env=env, capture_output=True, text=True, timeout=120)
+    trained = subprocess.run(
+        [sys.executable, "train.py"], cwd=work, env=env, capture_output=True, text=True, timeout=120
+    )
     check(trained.returncode == 0, f"the training script failed:\n{trained.stdout}\n{trained.stderr}")
-    check("half way" in trained.stdout and "a warning" in trained.stderr, "what the script printed did not reach its own streams")
+    check(
+        "half way" in trained.stdout and "a warning" in trained.stderr,
+        "what the script printed did not reach its own streams",
+    )
 
     first = runs()["first"]
     check(first["status"] == "finished", f"status is {first['status']}")
@@ -95,7 +105,9 @@ def main() -> None:
     check("half way" in printed and "a warning" in printed, f"console output was not kept:\n{printed}")
     check("a warning" not in ounce("logs", "first", "--stdout"), "--stdout shows standard error")
     check("training done" in ounce("events", "first"), "the event is missing")
-    check(len(ounce("history", "first", "--csv").strip().splitlines()) == 51, "history --csv is not 50 rows and a header")
+    check(
+        len(ounce("history", "first", "--csv").strip().splitlines()) == 51, "history --csv is not 50 rows and a header"
+    )
     check("first" in ounce("show", "first"), "show does not describe the run")
 
     chart = ounce("--style", "ascii", "plot", "first", "-m", "loss", "--width", "60", "--height", "8")
@@ -116,7 +128,9 @@ def main() -> None:
 
     # A run that is still going: seen as running, then stopped from outside.
     (work / "live.py").write_text(LIVE)
-    live = subprocess.Popen([sys.executable, "live.py"], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    live = subprocess.Popen(
+        [sys.executable, "live.py"], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
     try:
         deadline = time.time() + 60
         while True:
@@ -136,14 +150,24 @@ def main() -> None:
     check("stopping: smoke test" in output, f"the reason did not arrive:\n{output}")
     check(runs()["live"]["status"] == "stopped", f"status after stop: {runs()['live']['status']}")
     check("stopping: smoke test" in ounce("logs", "live"), "the last line was not kept")
-    check("not running" in subprocess.run(
-        [sys.executable, "-m", "ounce", "stop", "live"], cwd=work, env=env, capture_output=True, text=True, timeout=60,
-    ).stderr, "stopping a stopped run is not refused")
+    check(
+        "not running"
+        in subprocess.run(
+            [sys.executable, "-m", "ounce", "stop", "live"],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stderr,
+        "stopping a stopped run is not refused",
+    )
 
     import ounce as installed
 
     shutil.rmtree(work, ignore_errors=True)
-    print(f"ounce {installed.__version__} works on {platform.system()} {platform.machine()}, Python {platform.python_version()}")
+    where = f"{platform.system()} {platform.machine()}, Python {platform.python_version()}"
+    print(f"ounce {installed.__version__} works on {where}")
 
 
 if __name__ == "__main__":

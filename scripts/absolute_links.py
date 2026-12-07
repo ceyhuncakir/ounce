@@ -32,7 +32,7 @@ def opens_an_image(text: str, close: int) -> bool:
 
 
 def absolute(text: str, repository: str, ref: str) -> tuple[str, list[str]]:
-    """The text with every relative link made absolute, and the links changed."""
+    """Return the text with every relative link made absolute, and the links changed."""
     changed: list[str] = []
 
     def one_line(line: str) -> str:

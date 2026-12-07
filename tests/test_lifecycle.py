@@ -10,10 +10,9 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
-
 import ounce
-from conftest import cli, listed, read_jsonl, read_meta, read_metrics, run_script, series
+import pytest
+from conftest import cli, listed, read_jsonl, read_meta, run_script, series
 
 
 def only(store: Path) -> dict:
@@ -48,23 +47,21 @@ def test_a_with_block_records_how_it_ended(start):
         good.log({"x": 1})
     assert read_meta(good.dir)["status"] == "finished"
 
-    with pytest.raises(ZeroDivisionError):
-        with start() as bad:
-            bad.log({"x": 1})
-            1 / 0
+    with pytest.raises(ZeroDivisionError), start() as bad:
+        bad.log({"x": 1})
+        1 / 0
     meta = read_meta(bad.dir)
     assert meta["status"] == "failed" and meta["error"] == "ZeroDivisionError: division by zero"
     assert series(bad.dir, "x") == [1.0], "what was logged before the error is kept"
 
-    with pytest.raises(KeyboardInterrupt):
-        with start() as stopped:
-            raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt), start() as stopped:
+        raise KeyboardInterrupt
     assert read_meta(stopped.dir)["status"] == "interrupted"
 
 
 def test_the_module_follows_the_current_run(start):
     assert ounce.run is None
-    with pytest.raises(ounce.Error, match="call ounce.init"):
+    with pytest.raises(ounce.Error, match=r"call ounce\.init"):
         ounce.log({"x": 1})
     with pytest.raises(ounce.Error):
         ounce.config
@@ -277,7 +274,7 @@ def test_a_killed_process_reads_as_crashed_and_keeps_its_data(tmp_path):
     # A crashed run can be picked up where it stopped.
     resume = f"""
     import ounce
-    run = ounce.init(resume={run['id']!r}, quiet=True, system_interval=0, capture_git=False)
+    run = ounce.init(resume={run["id"]!r}, quiet=True, system_interval=0, capture_git=False)
     assert run.step == 49, run.step
     assert run.log({{"loss": -1}}) == 50
     """
@@ -291,8 +288,13 @@ def test_a_live_run_cannot_be_resumed_or_silently_deleted(tmp_path):
     script = START + "print(run.id, flush=True)\nsys.stdin.read()"
     env = {k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")}
     child = subprocess.Popen(
-        [sys.executable, "-c", script], cwd=tmp_path, env=env,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     try:
         run_id = child.stdout.readline().strip()
@@ -309,7 +311,9 @@ def test_a_live_run_cannot_be_resumed_or_silently_deleted(tmp_path):
 
 
 def test_a_forked_child_cannot_disturb_the_run(tmp_path):
-    body = START + """
+    body = (
+        START
+        + """
 run.flush()
 pid = os.fork()
 if pid == 0:
@@ -334,6 +338,7 @@ run.log({"loss": -1})
 run.finish()
 print("parent done")
 """
+    )
     result = run_script(body, tmp_path, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "parent done" in result.stdout
@@ -370,7 +375,9 @@ if __name__ == "__main__":
     script = tmp_path / "pool.py"
     script.write_text(body)
     env = {k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")}
-    result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120
+    )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
     runs = listed(tmp_path / ".ounce")
@@ -385,7 +392,9 @@ def test_ctrl_c_stops_a_follow_at_once(tmp_path, start, store):
     run.flush()
     follower = subprocess.Popen(
         [sys.executable, "-m", "ounce", "--dir", str(store), "history", "--follow"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     try:
         assert "loss=1" in follower.stdout.readline()

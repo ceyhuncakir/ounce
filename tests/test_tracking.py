@@ -7,9 +7,8 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pytest
-
 import ounce
+import pytest
 from conftest import cli, read_jsonl
 from ounce import _ounce
 
@@ -45,7 +44,7 @@ def test_statistics_agree_with_numpy(start):
 
 
 @pytest.mark.parametrize(
-    "values, dtype_bytes",
+    ("values", "dtype_bytes"),
     [
         (np.arange(10, dtype=np.float64) / 3, 8),
         (np.arange(10, dtype=np.float32), 4),
@@ -137,7 +136,9 @@ class FakeModule:
 
 
 def test_log_weights_understands_modules_and_gradients(start):
-    weight = FakeTensor(np.arange(6, dtype=np.float32).reshape(2, 3), grad=FakeTensor(np.full((2, 3), 0.5, dtype=np.float32)))
+    weight = FakeTensor(
+        np.arange(6, dtype=np.float32).reshape(2, 3), grad=FakeTensor(np.full((2, 3), 0.5, dtype=np.float32))
+    )
     frozen = FakeTensor(np.ones(4, dtype=np.float32))  # no gradient
     half = FakeTensor(np.ones(2, dtype=np.float16), dtype="torch.bfloat16")
     counts = FakeTensor(np.array([1, 2, 3]), dtype="torch.int64")
@@ -165,7 +166,7 @@ def test_watch_takes_snapshots_as_training_goes_on(start):
     params = {"w": np.zeros(3)}
     run = start()
     run.watch(params, every=10)
-    for step in range(35):
+    for _ in range(35):
         params["w"] = params["w"] + 1.0
         run.log({"loss": 1.0})
     run.unwatch(params)
@@ -181,7 +182,7 @@ def test_watch_takes_snapshots_as_training_goes_on(start):
         run.watch(params, every=0)
     run.watch(params, every=5)
     run.watch(params, every=2)  # watching again replaces the first
-    for step in range(5):
+    for _ in range(5):
         run.log({"loss": 1.0})
     run.unwatch()
     run.log({"loss": 1.0})
@@ -239,7 +240,12 @@ def test_artifacts_are_versioned_and_stored_by_content(start, store, tmp_path):
         run.log_artifact(checkpoint)
 
     records = read_jsonl(run.dir / "artifacts.jsonl")
-    assert [(r["name"], r["version"]) for r in records] == [("model", 0), ("model", 1), ("export", 0), ("dataset.bin", 0)]
+    assert [(r["name"], r["version"]) for r in records] == [
+        ("model", 0),
+        ("model", 1),
+        ("export", 0),
+        ("dataset.bin", 0),
+    ]
     assert records[0]["metadata"] == {"acc": 0.9}
 
     # And the command line hands back exactly the bytes that went in.
@@ -266,7 +272,7 @@ def test_real_torch_models_if_torch_is_installed(start):
         # Logging the loss tensor as it comes out of the step must not make
         # PyTorch complain about reading a tensor that tracks gradients.
         warnings.simplefilter("error")
-        for step in range(4):
+        for _ in range(4):
             optimizer.zero_grad()
             loss = model(torch.randn(16, 8)).pow(2).mean()
             assert loss.requires_grad

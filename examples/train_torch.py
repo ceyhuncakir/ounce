@@ -17,10 +17,9 @@ import math
 import time
 from pathlib import Path
 
+import ounce
 import torch
 from torch import nn
-
-import ounce
 
 
 def spirals(n: int, classes: int, noise: float, generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
@@ -57,8 +56,10 @@ def main() -> None:
     val_x, val_y = spirals(100, 3, 0.15, generator)
 
     model = nn.Sequential(
-        nn.Linear(2, args.hidden), nn.Tanh(),
-        nn.Linear(args.hidden, args.hidden), nn.Tanh(),
+        nn.Linear(2, args.hidden),
+        nn.Tanh(),
+        nn.Linear(args.hidden, args.hidden),
+        nn.Tanh(),
         nn.Linear(args.hidden, 3),
     )
     if args.optimizer == "adam":
