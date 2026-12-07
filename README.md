@@ -6,25 +6,7 @@ You log metrics, events, weights and checkpoints from Python (or Rust). ounce wr
 
 It is written in Rust. Logging costs well under a microsecond per call, the wheel is 1.5 MB, and the command line starts in about a millisecond.
 
-```
- ounce  .ounce                                                                                3 runs · 18:31:25
-┌ Runs (3) ──────────────────────────┐┌ 1 Charts  2  3  4  5  6  ──────────────────────────────────────────────┐
-│ ✓ adam-too-hot                  227││ log scale · /loss · 2 metrics                                          │
-│▌✓ sgd-0.1                       569││ train/loss  0.2314 0.001582                                            │
-│▌✓ adam-0.05                     569││      │⠤⣤⣤⣀⣀⣄⣠⣀⣠⣠⣀⣀⣀⣀⣠⣀⣀⡀                                               │
-│                                    ││    1 ┤  ⠈⠈⠈⠈⠉⠉⠉⢻⣴⡈⠉⠉⠉⠙⠉⠙⠛⠶⡦⣤⣤⣀⡀                                        │
-│                                    ││      │          ⠹⢧⣇⣀⢀       ⠉⠛⠟⡶⢶⣼⣷⣤⣠⡀⡆⢀⡆⡆  ⢰⡆  ⡆ ⡄ ⢠ ⢠  ⡄ ⡄  ⣦ ⢠   ⡄ ⢰│
-│                                    ││  0.1 ┤           ⠈⠏⣿⣾ ⡀   ⢰⡀      ⠋⠙⡏⠷⠿⠾⣿⣷⣼⣶⢿⣧⣶⣷⣇⣄⣇⢰⣸⡀⢸⡀⣀⡇ ⡇  ⣿ ⣸   ⡇ ⢸│
-│                                    ││      │             ⠘⢿⣴⣧⡀⣀ ⣿⣇            ⠁⠘ ⠃⠘⠁⠻⢹⠛⠛⢿⠿⠛⠻⢿⢿⠿⣷⣷⢿⣿⡿⣿⡶⣿⣾⣶⣷⣷⣴⣿│
-│                                    ││ 0.01 ┤               ⠛⠿⣷⣿⣴⣿⣿⣧⡄⡀                             ⠁   ⠉ ⠋⠁⠁⠁⠃│
-│                                    ││      │                 ⠉⠻⠻⠋⠿⡿⣷⣧⡀                                       │
-│                                    ││      │                      ⠁⠉⠋⠿⢾⣿⣆⣄⢀ ⣆⢠⣇⡀ ⢠⣠⡀⢀⡄⡀    ⡀        ⡀ ⢀   ⡀  │
-│                                    ││0.001 ┤                          ⠈⠙⠉⠛⠟⠛⠘⠟⡿⢷⠾⣿⡿⡿⣿⣿⢷⣶⣿⣴⣾⣷⣾⣶⣷⣇⣆⣿⣾⣆⣿⣧⣼⣤⣆⣴⣧⣴⣿│
-│                                    ││      └┬─────────────────────┬──────────────────────┬───────────────────│
-│                                    ││       0                    200                    400                  │
-└────────────────────────────────────┘└─────────────────────────────── ✓ adam-0.05 finished · 746ms · step 569 ┘
- ←↑↓→ chart   enter zoom   [ ] page   s smooth   y log   x time   / filter   ? help   q quit             ○ idle
-```
+![The ounce dashboard: three runs compared on five charts](docs/img/dashboard.png)
 
 ## Install
 
@@ -66,54 +48,91 @@ That prints one line when the run starts and one when it ends, and writes everyt
 
 ```console
 $ ounce ls
-ID        NAME          STATE     STARTED  RUNTIME  STEP  train/loss   val/loss  train/acc  TAGS
-kpiw4dfk  adam-too-hot  finished  2m ago     654ms   227       1.511      2.845     0.7083  adam
-muzwqzrx  sgd-0.1       finished  2m ago     953ms   569      0.2314    0.03594     0.9792  sgd
-tosg835w  adam-0.05     finished  2m ago     746ms   569    0.001582  0.0009557          1  adam
-4 more metrics (-m to choose)
+ID        NAME         STATE     STARTED  RUNTIME   STEP  train/loss  val/loss  train/acc  val/acc
+aaygjl1q  lr-too-high  failed    33s ago    155ms    445         nan    0.9303          0   0.6124
+n3yh0wss  sgd          finished  34s ago    499ms  1,499       0.202    0.2281     0.9158   0.9049
+fzmdj4p7  big-batch    finished  34s ago    493ms  1,499     0.05395   0.06826     0.9775   0.9716
+pmjyf0qp  baseline     finished  35s ago    486ms  1,499     0.03181   0.04435     0.9867   0.9815
+1 more metric (-m to choose)
 
-$ ounce plot adam-0.05 sgd-0.1 -m val/loss --log
-val/loss  log scale
-      │⠤⠤⠤⠤⣤⣤⣤⣤⡤⠤⠤⠤⣀⣀⣀⣀⣀⣀⣀⣀
-      │        ⠈⠒⢄         ⠉⠉⠒⠤⢄⣀
-      │           ⠑⡄             ⠉⠉⠒⠒⠢⠤⠤⣀⣀⣀
-  0.1 ┤            ⠈⠢⡀                     ⠉⠉⠑⠒⠒⠤⠤⠔⠒⠒⠢⠤⠤⣀⣀⣀⣀⣀⡀
-      │              ⠈⠑⢄⡀     ⢀                              ⠈⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒
-      │                 ⠈⠑⠢⢄⡠⠒⠁⠑⠤⡀
-      │                          ⠈⠢⢄
-      │                             ⠉⠒⠤⠤⣀⣀⣀⣀⣀⣀⣀⣀
-0.001 ┤                                         ⠉⠉⠉⠉⠉⠉⠉⠉⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒
-      └─────────────────────────┬───────────────────────────┬───────────────────────
-                               200                         400
-  ● adam-0.05  tosg835w  last 0.0009557  min 0.0009557  max 0.8344  30 points
-  ● sgd-0.1  muzwqzrx  last 0.03594  min 0.03594  max 1.004  30 points
+$ ounce plot baseline big-batch sgd -m val/loss --style line
+val/loss
+2 ┤──╮
+  │  ╰───╮
+  │───╮  ╰───╮
+  │─╮ ╰──╮   ╰────╮
+  │ ╰─●  ╰───╮    ╰─▲───╮
+1 ┤   ╰──╮   ■────╮     ╰──────╮
+  │      ╰──╮     ╰──────╮     ╰─────────╮
+  │         ╰──────╮     ╰──────╮        ▲───────────╮
+  │                ╰───────╮    ╰─■─────────╮        ╰────────▲─────────────╮
+  │                        ●────────────────╰───●──────■────────────────────╰──────▲────
+0 ┤                                                  ╰───────────────●──────■───────────
+  └──────────────────────┬──────────────────────────────┬───────────────────────────────
+                        500                            1k
+  ─●─  baseline   pmjyf0qp   last 0.04435   min 0.04435   max 1.337   10 points
+  ─■─  big-batch  fzmdj4p7   last 0.06826   min 0.06826   max 1.687   10 points
+  ─▲─  sgd        n3yh0wss   last  0.2281   min  0.2281   max 1.975   10 points
 
-$ ounce compare adam-0.05 sgd-0.1 -m "val/*"
-                      adam-0.05   sgd-0.1
-id                     tosg835w  muzwqzrx
-state                  finished  finished
-runtime                   746ms     953ms
-step                        569       569
+$ ounce plot sgd -m train/acc --style ascii
+train/acc
+    |                                                       ____________.---------------
+0.8 +                                        ______.-------'
+    |                              ____.----'
+0.6 +                       __.---'
+    |                 __.--'
+0.4 +            __.-'
+    |        _.-'
+0.2 +     _.'
+    |  .-'
+0.0 +-'
+    ++--------------------------+---------------------------+---------------------------
+     0                         500                         1k
+  ---  sgd  n3yh0wss   last 0.9158   min 0   max 0.9196   1,500 points
+
+$ ounce compare baseline sgd -m "val/*"
+                      baseline       sgd
+id                    pmjyf0qp  n3yh0wss
+state                 finished  finished
+runtime                  486ms     499ms
+step                     1,499     1,499
 
 config (differences)
-lr                         0.05       0.1
-optimizer                  adam       sgd
+lr                       0.001      0.01
+optimizer                 adam       sgd
 
 metrics (last)
-val/acc                       1         1
-val/loss              0.0009557   0.03594
+val/acc                 0.9815    0.9049
+val/loss               0.04435    0.2281
 
-$ ounce weights adam-0.05 -m "0.*"
-adam-0.05 · step 550 · 192 parameters
-NAME      KIND    SHAPE  PARAMS      MEAN        STD         MIN        MAX       NORM  ZEROS  DISTRIBUTION
-0.weight  weight   64×2     128  -0.05594      1.101      -2.372      1.946      12.47     0%  ▂▂▃▆██▇▆█▄▃▆▇▆▇█▇▆▃▅
-0.weight  grad     64×2     128  -4.58e-7    2.59e-5    -5.29e-5    5.93e-5  0.0002936     0%  ▃▃▄▄▆▃▅▅▅█▇▄▄▄▃▅▄▃▂▂
-0.bias    weight     64      64  -0.03538     0.4566      -0.784     0.8058      3.664     0%  █▆▆▂▄▃█▄█▇▇▅▂▄▆▆▅▅▄▄
-0.bias    grad       64      64  -1.99e-5  0.0001354  -0.0003285  0.0002412   0.001095     0%  ▄▂▃▂▂▃▄▄█▅▅▄▆▇▆▅▃▃▂▄
-12 snapshots recorded (--history to see them, --step N for one)
+$ ounce weights baseline --history -k grad
+NAME        KIND   STEP        MEAN       STD        MIN       MAX    NORM  ZEROS  DISTRIBUTION
+fc1.weight  grad      0     3.38e-5   0.02096   -0.08218   0.08259   2.964     0%  ▁▁▁▁▂▃▄▅▇██▇▅▄▂▂▁▁▁▁
+fc1.weight  grad    100    -2.51e-5   0.01674   -0.06686   0.08281   2.368     0%   ▁▁▁▁▂▃▅▇██▆▄▃▂▁▁▁▁▁
+fc1.weight  grad    200  -0.0001003   0.01359    -0.0542   0.06547   1.922     0%     ▁▁▁▂▃▆██▆▃▂▁▁▁▁
+fc1.weight  grad    300     5.43e-5   0.01092   -0.04606     0.041   1.544     0%      ▁▁▁▂▅██▅▂▁▁
+fc1.weight  grad    400    -8.95e-6  0.008901   -0.03778   0.03349   1.259     0%       ▁▁▂▄██▄▂▁▁
+fc1.weight  grad    500    -1.51e-5  0.007198   -0.02998    0.0278   1.018     0%        ▁▁▃██▃▁▁
 ```
 
-(The `compare` output above is trimmed by a few rows.)
+These are the runs that `cargo run -p ounce --example demo` records, and the output is cut short in places. The two charts name a style so that they show up right on this page; at a terminal, charts come in colour and in the `blocks` style of the picture at the top.
+
+### Drawing styles
+
+Charts can be drawn four ways. `--style` on any command chooses one, `OUNCE_STYLE` sets your default, and `d` in the dashboard steps through them.
+
+![The same three runs in each drawing style](docs/img/styles.png)
+
+| Style | Drawn with | Good to know |
+| --- | --- | --- |
+| `blocks` | Small solid blocks, three levels to a row | The default. Bold, and shows the band that noisy data covers. The characters date from 2020: if you see boxes or question marks instead, your terminal's font lacks them. |
+| `line` | One stroke of box-drawing characters | Crisp in every terminal. Moves a whole row at a time, so a smooth curve becomes steps. |
+| `braille` | Braille dots, four levels to a row | The finest detail and the lightest line. |
+| `ascii` | Nothing outside ASCII | For log files, e-mail and terminals that cannot show the rest. The whole of ounce follows: tables, marks and the dashboard's frames too. |
+
+ounce picks `ascii` by itself when the locale is not UTF-8 or on the Linux console, and `braille` in macOS's Terminal, whose fonts may lack the blocks.
+
+Vertical axes are labelled with round numbers that sit exactly on their rows, the same number of rows apart. Where a column of a `line` or `ascii` chart stands for many points, the stroke runs through their mean and a dotted whisker reaches out to any that lie far from it. Without colour (when piped, or with `--color never`), each run gets a marker on its line and in the legend instead.
 
 ### Commands
 
@@ -121,7 +140,7 @@ NAME      KIND    SHAPE  PARAMS      MEAN        STD         MIN        MAX     
 | --- | --- |
 | `ounce ls` | List runs, newest first. `-p PROJECT`, `-s STATUS`, `-t TAG` filter; `--sort METRIC` makes a leaderboard; `-m` and `-c` choose metric and config columns; `--json` for scripts. |
 | `ounce show [RUN]` | One run in full: metadata, config, a digest and sparkline of every metric, artifacts, recent events. |
-| `ounce plot [RUNS...] -m PATTERN` | Line charts, one line per run. `--smooth 0.9`, `--log`, `-x time`, `--system` for CPU, memory and GPU load. |
+| `ounce plot [RUNS...] -m PATTERN` | Line charts, one line per run. `--smooth 0.9`, `--log`, `-x time`, `--system` for CPU, memory and GPU load, `--style` for how they are drawn. |
 | `ounce compare [RUNS...]` | Config differences and results side by side. |
 | `ounce history [RUN]` | The logged values. `-f` follows a live run; `--csv` exports one row per step; `--json` prints one object per record. |
 | `ounce events [RUN]` | The run's events. `-f` follows, `--level warn` filters. |
@@ -144,6 +163,7 @@ Output is coloured at a terminal and plain when piped. `ounce history --csv | ..
 | `tab`, `1`–`6` | Charts, Overview, Events, System, Weights, Artifacts |
 | `enter` | Zoom the selected chart |
 | `s` `y` `x` | Smoothing, log scale, time axis |
+| `d` | Next drawing style: blocks, line, braille, ascii |
 | `/` | Filter the focused pane (runs by name, tag or state; metrics by name) |
 | `?` `q` | Help, quit |
 

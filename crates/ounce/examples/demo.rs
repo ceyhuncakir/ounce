@@ -100,8 +100,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let run = init.start()?;
         run.event(Level::Info, "training started");
 
-        let speed = (plan.lr.log10() + 4.0) * if plan.optimizer == "adam" { 1.4 } else { 0.8 };
-        let floor = 0.02 + 8.0 / plan.batch_size as f64 * 0.05;
+        // Made-up but plausible: Adam gets going faster than SGD, a larger
+        // batch takes more steps but is less noisy, and SGD settles higher.
+        let adam = plan.optimizer == "adam";
+        let batches = 64.0 / plan.batch_size as f64;
+        let speed = (plan.lr.log10() + 4.0) * if adam { 1.4 } else { 0.3 } * batches.powf(0.35);
+        let floor = 0.02 + batches * 0.00625 + if adam { 0.0 } else { 0.05 };
+        let noise = 0.04 * batches.sqrt();
         let mut best_acc: f64 = 0.0;
         let mut weights: Vec<f32> = (0..20_000).map(|_| (rng.normal() * 0.05) as f32).collect();
 
@@ -109,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let progress = step as f64 / 300.0 * speed;
             let mut loss = floor
                 + 2.3 * (-progress).exp()
-                + rng.normal().abs() * 0.04 * (-progress * 0.3).exp();
+                + rng.normal().abs() * noise * (-progress * 0.3).exp();
             if let Some(at) = plan.diverges_at {
                 if step >= at {
                     loss *= ((step - at) as f64 * 0.35).exp();
