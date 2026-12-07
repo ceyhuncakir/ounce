@@ -79,7 +79,7 @@ jobs:
       # The runners no longer carry a Python this old; uv still installs one.
       - name: Install uv
         if: ${{ matrix.oldest }}
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Try the wheel on the oldest Python it supports
         if: ${{ matrix.oldest }}
         run: |
