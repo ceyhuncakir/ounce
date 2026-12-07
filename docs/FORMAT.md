@@ -98,7 +98,7 @@ A digest of `metrics.jsonl`, so listing runs never re-reads their history.
 | `step` | Step of the most recent log call. |
 | `records` | Number of log calls. |
 | `metrics` | Per metric: `last`, `last_step`, `min`, `min_step`, `max`, `max_step`, `sum` and `count` of the finite values, and `nonfinite`, the number of NaN or infinite values. |
-| `pace` | A few moments of the current stretch of work, each a `[time, step]` pair: `first` and `last` log call, and `older` and `newer`, the starts of the previous and the current 30-second window. Speed is steps per second from `older` (else `newer`, else `first`) to `last`; time remaining is the steps left to `total_steps` at that speed. |
+| `pace` | A few moments of the current stretch of work, each a `[time, step]` pair: `first` and `last` log call, and `older` and `newer`, the starts of the previous and the current 30-second window. Speed is steps per second from `older` (from `first`, while there is no `older` yet) to `last`, so it covers the last 30 to 60 seconds; time remaining is the steps left to `total_steps` at that speed, less the time since `last`. The marks start afresh when a run is resumed. |
 
 The digest is a cache. A reader uses it as is when `metrics_len` equals the file's length, reads only the remainder when the file is longer (the writer died between a flush and its next digest), and rebuilds it from scratch when it is missing or claims more bytes than exist. Readers never write it.
 

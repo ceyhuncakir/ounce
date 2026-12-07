@@ -436,6 +436,20 @@ def test_reproduce_brings_back_code_packages_and_command(tmp_path):
     assert f"ounce-ml=={ounce.__version__}" in packages
 
 
+def test_a_failure_to_record_never_breaks_printing():
+    import io
+
+    real = io.StringIO()
+
+    def broken(text):
+        raise RuntimeError("the run is gone")
+
+    tee = ounce._Tee(real, broken)
+    assert tee.write("still printed\n") == len("still printed\n")
+    tee.writelines(["a\n", "b\n"])
+    assert real.getvalue() == "still printed\na\nb\n"
+
+
 def test_a_script_started_from_elsewhere_still_records_its_code(tmp_path):
     repo = tmp_path / "project"
     repo.mkdir()

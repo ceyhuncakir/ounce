@@ -1521,6 +1521,18 @@ fn a_copy_of_a_store_is_judged_as_of_its_last_sync() {
         Status::Finished
     );
 
+    // The process writing the original is not on this machine, even when
+    // the two machines go by the same name (two laptops called `localhost`,
+    // or a copy made on the machine itself). A copy never asks this
+    // machine whether that process is alive.
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    update_meta(&copied.dir, |m| m.pid = dead_pid).unwrap();
+    let copied = copy.resolve("far-away").unwrap();
+    assert_eq!(copied.meta.host, ounce::hostname());
+    assert_eq!(copied.status_at(synced + 1.0), Status::Running);
+
     // A run that was already silent when the copy was made is dead in the
     // copy too.
     copy.set_mirror(&Mirror {

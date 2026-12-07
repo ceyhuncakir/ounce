@@ -782,6 +782,33 @@ fn a_zoomed_chart_can_be_read_off_and_zoomed_into() {
     assert!(app.window.is_none() && app.zoom);
     press(&mut app, KeyCode::Esc);
     assert!(!app.zoom);
+    // The stretch shown is the one asked for, even where the data stops
+    // short of it: the axis and the line above the charts must agree.
+    press(&mut app, KeyCode::Enter);
+    app.window = Some((30.0, 90.0));
+    let text = screen(&mut app);
+    assert!(text.contains("from 30 to 90"), "{text}");
+    let axis = text
+        .lines()
+        .find(|l| l.contains("40") && l.contains("60"))
+        .unwrap_or_else(|| panic!("no axis in\n{text}"));
+    assert!(axis.contains("80"), "the axis runs on to 90: {axis}");
+
+    // A place along the steps means nothing along another axis: changing
+    // the axis drops the cursor and the stretch.
+    app.window = None;
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Char('+'));
+    assert!(app.pointer.is_some() && app.window.is_some());
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(
+        (app.x.clone(), app.pointer, app.window),
+        (XKind::Time, None, None)
+    );
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.zoom);
+
     // Outside a zoomed chart the arrows move between charts, as before.
     press(&mut app, KeyCode::Home);
     press(&mut app, KeyCode::Right);

@@ -262,7 +262,8 @@ def test_lightning_training_joins_the_current_run_and_stops_when_asked(tiny_fit,
     lightning = pytest.importorskip("lightning")
     from ounce.integrations.lightning import OunceCallback, OunceLogger
 
-    run = start(name="mine", config={"seed": 7})
+    # The module's own `width` is 4: what was written by hand stays.
+    run = start(name="mine", config={"seed": 7, "width": 64})
 
     class AskToStop(lightning.Callback):
         def on_train_batch_end(self, trainer, module, *args, **kwargs):
@@ -278,7 +279,7 @@ def test_lightning_training_joins_the_current_run_and_stops_when_asked(tiny_fit,
     run.finish()
     meta = read_meta(run.dir)
     assert meta["status"] == "stopped"
-    assert meta["config"] == {"seed": 7, "lr": 0.05, "width": 4, "slow": 0.02}
+    assert meta["config"] == {"seed": 7, "lr": 0.05, "width": 64, "slow": 0.02}
     assert meta["total_steps"] == 10_000
 
 
