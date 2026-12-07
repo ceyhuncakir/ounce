@@ -5,9 +5,22 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the run before it pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml selects the compiler and its components.
@@ -17,3 +30,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: scripts/check.sh
+
+  # Cargo.toml promises a minimum Rust version; this is what keeps the
+  # promise true.
+  msrv:
+    name: oldest supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with the Rust version Cargo.toml names
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "rust-version is $version"
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --workspace --locked
