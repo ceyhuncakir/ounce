@@ -288,6 +288,10 @@ Output is coloured at a terminal and plain when piped. `ounce history --csv | ..
 | `/` | Filter the focused pane (runs by name, tag or state; metrics by name) |
 | `?` `q` | Help, quit |
 
+![A zoomed chart with the cursor at step 415: the legend reads each run's value there](docs/img/cursor.png)
+
+Zoomed into one chart, the arrows move a cursor along it and the legend reads off each run's value under it; `+` and `-` show less or more of the axis around the cursor.
+
 The dashboard re-reads only what was appended since its last look, so it can stay open next to a training run. A cursor resting on the newest run follows new runs as they start.
 
 ## Python API
