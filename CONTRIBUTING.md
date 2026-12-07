@@ -31,7 +31,7 @@ cargo run -p ounce-cli -- ui              # look at them
 | `crates/ounce-py` | The Python extension (PyO3) |
 | `python/ounce` | The Python API, and `integrations/` for Hugging Face and Lightning |
 | `tests` | Python tests. Rust tests sit next to the code they test, and in each crate's `tests/` |
-| `docs/FORMAT.md` | The on-disk format |
+| `docs` | The on-disk format (`FORMAT.md`), the commands and keys (`COMMANDS.md`), the Python and Rust API (`API.md`) |
 
 ## What a change needs
 

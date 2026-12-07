@@ -3,7 +3,7 @@
     python scripts/absolute_links.py OWNER/REPO REF [README.md]
 
 PyPI shows a package's README as it is, away from the repository, so a link
-to `docs/img/dashboard.png` or to `LICENSE` leads nowhere there. The release
+to `docs/img/demo.gif` or to `LICENSE` leads nowhere there. The release
 workflow runs this on its own checkout before it builds anything: images then
 point at the raw file and other links at the file's page, both at the tag
 being released. The README in the repository itself stays relative.
