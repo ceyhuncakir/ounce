@@ -1,0 +1,55 @@
+# Contributing
+
+Bug reports, ideas and patches are welcome. For anything larger than a fix, open an issue first so we can agree on the shape of it before you write the code.
+
+## Setting up
+
+You need [rustup](https://rustup.rs) (the repository pins its Rust version in `rust-toolchain.toml`, and rustup installs it on first use) and [uv](https://docs.astral.sh/uv/).
+
+```sh
+git clone https://github.com/ceyhuncakir/ounce
+cd ounce
+scripts/check.sh
+```
+
+`scripts/check.sh` is everything CI runs: formatting, clippy with warnings as errors, the Rust tests, a build of the Python extension into `.venv`, and the Python tests. It creates `.venv` the first time. A change is ready when it passes.
+
+To try your build by hand:
+
+```sh
+cargo run -p ounce --example demo         # record a few simulated runs into ./.ounce
+cargo run -p ounce-cli -- ui              # look at them
+.venv/bin/python examples/quickstart.py   # the Python side, after check.sh built it
+```
+
+## Where things are
+
+| Path | Contents |
+| --- | --- |
+| `crates/ounce` | The library: store format, writer thread, reader |
+| `crates/ounce-cli` | The `ounce` command and the dashboard |
+| `crates/ounce-py` | The Python extension (PyO3) |
+| `python/ounce` | The Python API, and `integrations/` for Hugging Face and Lightning |
+| `tests` | Python tests. Rust tests sit next to the code they test, and in each crate's `tests/` |
+| `docs/FORMAT.md` | The on-disk format |
+
+## What a change needs
+
+- **A test that fails without it.** Behaviour that no test pins down tends to be broken by the next change.
+- **The format stays readable.** Data files are append-only and old stores must keep reading. A change to what is written goes into `docs/FORMAT.md` in the same commit; new fields are optional, and readers ignore fields they do not know.
+- **Every drawing style.** Anything that draws must also work with `--style ascii`, where no character outside 7-bit ASCII may appear. There is a test that checks the whole dashboard for this.
+- **No new runtime requirements** on the training side. The Python package depends on nothing; frameworks are imported only by their own integration.
+
+The tests of the framework hooks train tiny models with the real frameworks and are skipped where those are missing. To run them too:
+
+```sh
+uv pip install --python .venv/bin/python torch transformers accelerate lightning
+```
+
+## Releasing
+
+1. Set the new version in the root `Cargo.toml`: `workspace.package.version` and the two `ounce` entries under `workspace.dependencies`. The Python package takes its version from there.
+2. Add a section for it at the top of `CHANGELOG.md`, headed `## [X.Y.Z] - date`.
+3. Commit, then `git tag vX.Y.Z` and `git push origin main vX.Y.Z`.
+
+The tag starts the `release` workflow. It builds a wheel for each platform, tries every wheel on the platform it is for, and attaches them to a GitHub release whose notes are that section of the changelog. `gh workflow run release` does all of that except the release, as a rehearsal.

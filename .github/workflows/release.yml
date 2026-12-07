@@ -1,0 +1,170 @@
+name: release
+
+# Builds a wheel for every platform, tries each wheel on the platform it is
+# for, and on a version tag attaches them all to a GitHub release.
+#
+#   git tag v0.2.0 && git push origin main v0.2.0    a release
+#   gh workflow run release                          a rehearsal: all of it but the release
+#
+# The wheels use Python's stable ABI, so one wheel per platform serves every
+# Python from 3.9 up.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  wheel:
+    name: wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Tried on the oldest Python the wheel claims to support.
+          - name: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+            python: "3.9"
+            tests: required
+          # Cross-compiled, then tried in an emulated arm64 container.
+          - name: linux-aarch64
+            runner: ubuntu-latest
+            target: aarch64
+            python: "3.13"
+            emulated: true
+          # One wheel for Intel and Apple silicon; tried on Apple silicon.
+          - name: macos
+            runner: macos-latest
+            target: universal2-apple-darwin
+            python: "3.13"
+            tests: required
+          - name: windows-x86_64
+            runner: windows-latest
+            target: x64
+            python: "3.13"
+            tests: reported
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      # The Rust version comes from rust-toolchain.toml. On Linux the build
+      # runs in a manylinux container, so the wheel works on old systems.
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: auto
+
+      - name: Try the wheel
+        if: ${{ !matrix.emulated }}
+        shell: bash
+        run: |
+          python -m pip install --no-index --find-links dist ounce-ml
+          python scripts/smoke.py
+
+      - name: Set up arm64 emulation
+        if: ${{ matrix.emulated }}
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Try the wheel (emulated)
+        if: ${{ matrix.emulated }}
+        run: |
+          docker run --rm --platform linux/arm64 -v "$PWD:/src:ro" python:${{ matrix.python }}-slim \
+            sh -c "pip install --no-index --find-links /src/dist ounce-ml && python /src/scripts/smoke.py"
+
+      # The whole Python test suite, against the wheel rather than a
+      # development build.
+      - name: Run the tests against the wheel
+        if: ${{ matrix.tests == 'required' }}
+        shell: bash
+        run: |
+          python -m pip install pytest numpy
+          python -m pytest tests
+      # Windows is not a supported platform yet: its failures are shown, and
+      # do not hold up a release.
+      - name: Run the tests against the wheel (reported only)
+        if: ${{ matrix.tests == 'reported' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          python -m pip install pytest numpy
+          python -m pytest tests
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build the source distribution
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      # pip unpacks it somewhere else and builds it there, with only what
+      # is inside it: that is what proves nothing was left out.
+      - name: Build a wheel from it, and try that
+        run: |
+          python -m pip install dist/*.tar.gz
+          cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/scripts/smoke.py"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [wheel, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check that the tag is the version that was built
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          ls -l dist
+          if [ ! -f "dist/ounce_ml-${version}.tar.gz" ]; then
+            echo "::error::the tag ${GITHUB_REF_NAME} is not the version in Cargo.toml"
+            exit 1
+          fi
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The notes are this version's section of the changelog.
+          awk -v version="$version" '/^## /{ wanted = index($0, "[" version "]") > 0; next } wanted' CHANGELOG.md > notes.md
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          if [ -s notes.md ]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --title "ounce $version" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "ounce $version" --generate-notes
+          fi

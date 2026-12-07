@@ -1,5 +1,9 @@
 # ounce
 
+[![ci](https://github.com/ceyhuncakir/ounce/actions/workflows/ci.yml/badge.svg)](https://github.com/ceyhuncakir/ounce/actions/workflows/ci.yml)
+[![release](https://github.com/ceyhuncakir/ounce/actions/workflows/release.yml/badge.svg)](https://github.com/ceyhuncakir/ounce/releases)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Experiment tracking for machine learning that lives entirely in your terminal.
 
 You log metrics, events, weights and checkpoints from Python (or Rust). ounce writes them to plain files in a `.ounce` directory next to your code, along with what the program printed and the exact state of its code. The `ounce` command lists, compares and plots your runs, and `ounce ui` is a live dashboard. There is no server, no account, no browser and no background process.
@@ -10,19 +14,25 @@ It is written in Rust. Logging costs well under a microsecond per call, the whee
 
 ## Install
 
-You need a Rust toolchain (1.95 or newer; the repository pins 1.98.1 through `rust-toolchain.toml`) and Python 3.9 or newer.
+**A prebuilt wheel.** Every [release](https://github.com/ceyhuncakir/ounce/releases) carries wheels for Linux (x86-64 and arm64), macOS (Intel and Apple silicon) and Windows (x86-64). Download the one for your platform and install the file into the Python environment you train in:
 
 ```sh
-# Into the Python environment you train in. This also installs the `ounce` command.
-uv pip install /path/to/ounce            # or: pip install /path/to/ounce
-
-# Optional: the same command as a native binary, usable outside any environment.
-cargo install --path /path/to/ounce/crates/ounce-cli
+pip install ounce_ml-0.1.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
-To build one wheel that installs anywhere without a compiler, run `maturin build --release --out dist`. The wheel targets the stable Python ABI, so the same file works on every Python from 3.9 up.
+One wheel serves every Python from 3.9 up, has no dependencies, and brings the `ounce` command with it.
 
-The Python distribution is called `ounce-ml`, because the name `ounce` on PyPI belongs to someone else. You still `import ounce`.
+**From source.** With a Rust toolchain, 1.95 or newer ([rustup](https://rustup.rs) installs one):
+
+```sh
+# The Python package, and with it the `ounce` command.
+pip install git+https://github.com/ceyhuncakir/ounce
+
+# Optional: the command alone as a native binary, usable outside any environment.
+cargo install --git https://github.com/ceyhuncakir/ounce ounce-cli
+```
+
+The Python distribution is called `ounce-ml`, because the name `ounce` on PyPI belongs to someone else. You still `import ounce`. It is not on PyPI yet, so `pip install ounce-ml` on its own will not find it.
 
 ## Track a run
 
@@ -417,6 +427,8 @@ Logging hands values to a background thread through a bounded queue. If you log 
 ```sh
 scripts/check.sh      # format, lint, Rust tests, build the extension, Python tests
 ```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rest: setting up, what a change needs, and how a release is made. [CHANGELOG.md](CHANGELOG.md) says what each release changed.
 
 The tests of the framework hooks train tiny models with the real frameworks, and are skipped where those are missing: `uv pip install --python .venv/bin/python torch transformers accelerate lightning` to run them too.
 

@@ -11,6 +11,9 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 readme = "README.md"
+authors = ["Ceyhun Cakir"]
+repository = "https://github.com/ceyhuncakir/ounce"
+homepage = "https://github.com/ceyhuncakir/ounce"
 keywords = ["machine-learning", "experiment-tracking", "mlops", "cli", "tui"]
 categories = ["command-line-utilities", "science"]
 
