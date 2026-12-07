@@ -12,7 +12,12 @@ cd ounce
 scripts/check.sh
 ```
 
-`scripts/check.sh` is everything CI runs: formatting, clippy with warnings as errors, the Rust tests, a build of the Python extension into `.venv`, and the Python tests. It creates `.venv` the first time. A change is ready when it passes.
+`scripts/check.sh` is everything CI runs, and a change is ready when it passes. It creates `.venv` the first time. In order:
+
+- **Format:** `cargo fmt` and `ruff format`.
+- **Lint:** `cargo clippy` with warnings as errors, `ruff check`, and `mypy --strict` on the Python package. The policy is written down in `Cargo.toml` (`[workspace.lints]`) and `pyproject.toml`, with a reason next to everything that is switched off.
+- **Documentation:** `cargo doc` with warnings as errors, so every link in the API docs resolves.
+- **Tests:** the Rust tests, a build of the Python extension into `.venv`, and the Python tests.
 
 To try your build by hand:
 
@@ -38,6 +43,7 @@ cargo run -p ounce-cli -- ui              # look at them
 - **A test that fails without it.** Behaviour that no test pins down tends to be broken by the next change.
 - **The format stays readable.** Data files are append-only and old stores must keep reading. A change to what is written goes into `docs/FORMAT.md` in the same commit; new fields are optional, and readers ignore fields they do not know.
 - **Every drawing style.** Anything that draws must also work with `--style ascii`, where no character outside 7-bit ASCII may appear. There is a test that checks the whole dashboard for this.
+- **No lint silenced without a reason.** Where a lint is wrong for a line, say why with `#[expect(..., reason = "...")]` or a `# noqa` followed by the reason. Public items of the `ounce` crate and of the Python package are documented; the build fails if one is not.
 - **No new runtime requirements** on the training side. The Python package depends on nothing; frameworks are imported only by their own integration.
 
 The tests of the framework hooks train tiny models with the real frameworks and are skipped where those are missing. To run them too:

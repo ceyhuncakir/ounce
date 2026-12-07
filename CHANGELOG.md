@@ -2,6 +2,15 @@
 
 What changed in each release, newest first. Versions follow [semantic versioning](https://semver.org); the on-disk format has its own version number, described in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [Unreleased]
+
+Nothing changes in what ounce records or shows.
+
+- **Python types.** The package passes `mypy --strict`. `Config` is a `dict[str, Any]`, `Artifact.files` and `Artifact.aliases` say what they hold, and `Run.__exit__` and the callbacks are annotated in full.
+- **Rust API docs.** Every public item of the `ounce` crate is documented, and every function that can fail says when it does. `Init` and `ArtifactOptions` warn when they are built and then dropped unused.
+- **Exit status.** The `ounce` binary exits with 1, not 0, if the command line ever reports a status outside 0 to 255.
+- **Internal.** One lint policy for the workspace (clippy's pedantic group, no `unwrap` outside tests, every `unsafe` block explained), ruff and mypy for the Python code, and all of it in `scripts/check.sh`.
+
 ## [0.1.1] - 2026-12-07
 
 Nothing in the code changed. This release exists so that the pages on PyPI and crates.io show the current README: 0.1.0 went out with one that still said the package was not on PyPI.
