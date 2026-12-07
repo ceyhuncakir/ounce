@@ -36,6 +36,27 @@ pub struct Remote {
     mirror: PathBuf,
 }
 
+/// Whether rsync's complaint is that the store's own directory is not there,
+/// as opposed to a file inside it having gone since it was listed.
+///
+/// The two rsyncs in use say it differently. GNU rsync:
+/// `change_dir "/data/.ounce/runs" failed: No such file or directory (2)`.
+/// The one macOS ships: `error: /data/.ounce/runs/: (l)stat: No such file or
+/// directory`.
+fn store_is_missing(said: &str, store: &str) -> bool {
+    let runs = format!("{}/runs", store.trim_end_matches('/'));
+    said.lines()
+        .filter(|line| line.contains("No such file or directory"))
+        .any(|line| {
+            line.contains("change_dir")
+                || line.match_indices(&runs).any(|(at, _)| {
+                    // The directory itself, not something below it.
+                    let after = line[at + runs.len()..].trim_start_matches('/');
+                    !after.starts_with(|c: char| c.is_alphanumeric() || c == '.' || c == '_')
+                })
+        })
+}
+
 /// What a sync should bring along.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyncOptions {
@@ -194,7 +215,7 @@ impl Remote {
             return Ok(());
         }
         let said = String::from_utf8_lossy(&output.stderr);
-        if said.contains("No such file or directory") && said.contains("change_dir") {
+        if store_is_missing(&said, &self.path) {
             bail!("there is no ounce store at {}", self.spec);
         }
         // The lines that say what went wrong, not rsync's closing summary.
@@ -380,6 +401,36 @@ mod tests {
         for bad in ["", "   ", ":path", "-oProxyCommand=x:path"] {
             assert!(Remote::parse(bad, Path::new("/cache")).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_store_is_recognised_whichever_rsync_says_so() {
+        // GNU rsync, as on Linux.
+        let gnu = "rsync: [sender] change_dir \"/no/such/place/.ounce/runs\" failed: \
+                   No such file or directory (2)\nrsync error: some files/attrs were not \
+                   transferred (see previous errors) (code 23) at main.c(1338) [Receiver=3.4.1]";
+        assert!(store_is_missing(gnu, "/no/such/place/.ounce"));
+        // The rsync that macOS ships.
+        let mac = "rsync(10706): error: /no/such/place/.ounce/runs/: (l)stat: No such file or \
+                   directory\nrsync(10705): warning: receiver has empty file list: exiting";
+        assert!(store_is_missing(mac, "/no/such/place/.ounce"));
+        // A path given relative to the home directory comes back absolute.
+        let relative =
+            "rsync(1): error: /home/me/work/.ounce/runs/: (l)stat: No such file or directory";
+        assert!(store_is_missing(relative, "work/.ounce"));
+
+        // A file inside the store that went away is not a missing store.
+        let inside = "rsync(1): error: /data/.ounce/runs/abc123/meta.json: (l)stat: No such file \
+                      or directory";
+        assert!(!store_is_missing(inside, "/data/.ounce"));
+        let sibling = "rsync(1): error: /data/.ounce/runs.old/: (l)stat: No such file or directory";
+        assert!(!store_is_missing(sibling, "/data/.ounce"));
+        // Nor is any other failure.
+        assert!(!store_is_missing(
+            "ssh: connect to host gpu port 22: Connection refused",
+            "/data/.ounce"
+        ));
+        assert!(!store_is_missing("", "/data/.ounce"));
     }
 
     #[test]

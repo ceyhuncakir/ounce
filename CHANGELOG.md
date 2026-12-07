@@ -8,6 +8,7 @@ Nothing changes in what ounce records or shows.
 
 - **Python types.** The package passes `mypy --strict`. `Config` is a `dict[str, Any]`, `Artifact.files` and `Artifact.aliases` say what they hold, and `Run.__exit__` and the callbacks are annotated in full.
 - **Rust API docs.** Every public item of the `ounce` crate is documented, and every function that can fail says when it does. `Init` and `ArtifactOptions` warn when they are built and then dropped unused.
+- **`--remote` from a Mac.** A path with no store behind it is reported as "there is no ounce store at ..." there too. The rsync that macOS ships words the failure differently, and it came out as "cannot reach".
 - **Exit status.** The `ounce` binary exits with 1, not 0, if the command line ever reports a status outside 0 to 255.
 - **Internal.** One lint policy for the workspace (clippy's pedantic group, no `unwrap` outside tests, every `unsafe` block explained), ruff and mypy for the Python code, and all of it in `scripts/check.sh`.
 
