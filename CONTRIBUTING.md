@@ -77,4 +77,4 @@ cargo publish -p ounce-cli
 
 ### When a release run fails on macOS
 
-GitHub's macOS runners are sometimes all taken, and a job that has waited 15 minutes for one is dropped, which fails the run. Nothing is wrong with the build then: `gh run rerun <run id> --failed` later picks it up where it stopped.
+GitHub's macOS runners are sometimes all taken, and a job that has waited 15 minutes for one is dropped, which fails the run. Nothing is wrong with the build then: `gh run rerun <run id> --failed` later picks it up where it stopped. If Apple silicon runners stay unavailable, `gh variable set MACOS_RUNNER --body macos-15-intel` makes every run use an Intel Mac instead until the variable is deleted; the wheel is the same, and the Intel half of it is the one that gets tried.
