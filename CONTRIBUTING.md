@@ -54,4 +54,27 @@ uv pip install --python .venv/bin/python torch transformers accelerate lightning
 
 The tag starts the `release` workflow. It builds a wheel for each platform, tries every wheel on the platform it is for, and attaches them to a GitHub release whose notes are that section of the changelog. `gh workflow run release` does all of that except the release, as a rehearsal.
 
+### Publishing to PyPI
+
+Off by default. To turn it on, once:
+
+1. Make the repository public; the package page links to it.
+2. On pypi.org, under *Your account → Publishing*, add a pending publisher: project `ounce-ml`, owner `ceyhuncakir`, repository `ounce`, workflow `release.yml`, no environment. PyPI then trusts this workflow, and no token is stored anywhere.
+3. `gh variable set PUBLISH_TO_PYPI --body true`
+
+From then on every version tag uploads the wheels and the source distribution, and `pip install ounce-ml` finds them. The README built into the package has its links made absolute first (`scripts/absolute_links.py`), because PyPI shows it away from the repository.
+
+### Publishing to crates.io
+
+By hand, after the tag, with a token from crates.io (`cargo login`, once):
+
+```sh
+cargo publish -p ounce        # the library first: the command depends on it
+cargo publish -p ounce-cli
+```
+
+`cargo package -p ounce -p ounce-cli` is the rehearsal: it builds both from exactly what would be uploaded. A published version cannot be replaced, only yanked.
+
+### When a release run fails on macOS
+
 GitHub's macOS runners are sometimes all taken, and a job that has waited 15 minutes for one is dropped, which fails the run. Nothing is wrong with the build then: `gh run rerun <run id> --failed` later picks it up where it stopped.

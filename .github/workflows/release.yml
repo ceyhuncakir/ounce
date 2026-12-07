@@ -1,7 +1,9 @@
 name: release
 
 # Builds a wheel for every platform, tries each wheel on the platform it is
-# for, and on a version tag attaches them all to a GitHub release.
+# for, and on a version tag attaches them all to a GitHub release. Once the
+# repository variable PUBLISH_TO_PYPI is "true", a tag also uploads them to
+# PyPI (CONTRIBUTING.md has the one-time setup).
 #
 #   git tag v0.2.0 && git push origin main v0.2.0    a release
 #   gh workflow run release                          a rehearsal: all of it but the release
@@ -69,6 +71,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      # PyPI shows the README away from the repository, where a relative link
+      # leads nowhere. The copy that is built into the package gets absolute
+      # ones, pointing at this tag.
+      - name: Make the README's links absolute
+        shell: bash
+        run: python scripts/absolute_links.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+
       # The Rust version comes from rust-toolchain.toml. On Linux the build
       # runs in a manylinux container, so the wheel works on old systems.
       - name: Build the wheel
@@ -129,6 +138,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Make the README's links absolute
+        run: python scripts/absolute_links.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
       - name: Build the source distribution
         uses: PyO3/maturin-action@v1
         with:
@@ -180,3 +191,24 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/* --title "ounce $version" --generate-notes
           fi
+
+  pypi:
+    name: PyPI
+    # Off until the repository variable says otherwise, so that a tag cannot
+    # publish by surprise.
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_TO_PYPI == 'true' }}
+    needs: [wheel, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      # PyPI is told to trust this workflow of this repository, and takes its
+      # word for who it is: there is no token to store or to leak.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A run picked up again after a partial upload carries on.
+          skip-existing: true
