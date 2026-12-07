@@ -176,6 +176,7 @@ pub struct Init {
     system_interval: Option<Duration>,
     flush_interval: Duration,
     heartbeat_interval: Duration,
+    output_limit: u64,
     problem: Option<String>,
 }
 
@@ -210,6 +211,7 @@ impl Init {
             system_interval: Some(Duration::from_secs(10)),
             flush_interval: Duration::from_millis(500),
             heartbeat_interval: Duration::from_secs(5),
+            output_limit: OUTPUT_LIMIT,
             problem: None,
         }
     }
@@ -301,6 +303,14 @@ impl Init {
     /// recorded when the working directory is not in a repository.
     pub fn code_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.code_dir = Some(dir.into());
+        self
+    }
+
+    /// How many bytes of printed output to keep before the rest is left out
+    /// (64 MiB unless said otherwise). The program goes on printing either
+    /// way; this only bounds what is saved.
+    pub fn output_limit(mut self, bytes: u64) -> Self {
+        self.output_limit = bytes;
         self
     }
 
@@ -489,6 +499,7 @@ impl Init {
             summary,
             self.flush_interval,
             self.heartbeat_interval,
+            self.output_limit,
             Arc::clone(&error),
             Arc::clone(&stop),
         )?;
@@ -578,6 +589,18 @@ fn without_credentials(url: &str) -> String {
         }
     }
     url.to_owned()
+}
+
+/// `64 MB`, `2.0 kB`: a size for a message.
+fn human_bytes(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        format!("{} MB", bytes / MB)
+    } else if bytes >= 1024 {
+        format!("{:.1} kB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 /// The state of the code in `cwd`. Uncommitted changes are written to
@@ -1202,6 +1225,7 @@ struct Writer {
     last_stop_check: Instant,
     flush_interval: Duration,
     heartbeat_interval: Duration,
+    output_limit: u64,
     error: Arc<Mutex<Option<String>>>,
     stop: Arc<StopFlag>,
 }
@@ -1212,6 +1236,7 @@ impl Writer {
         summary: Summary,
         flush_interval: Duration,
         heartbeat_interval: Duration,
+        output_limit: u64,
         error: Arc<Mutex<Option<String>>>,
         stop: Arc<StopFlag>,
     ) -> Result<Writer> {
@@ -1239,6 +1264,7 @@ impl Writer {
             last_stop_check: Instant::now(),
             flush_interval,
             heartbeat_interval,
+            output_limit,
             error,
             stop,
         };
@@ -1371,14 +1397,14 @@ impl Writer {
         if self.output_full {
             return;
         }
-        if self.output.len >= OUTPUT_LIMIT {
+        if self.output.len >= self.output_limit {
             self.output_full = true;
             let note = OutputRecord {
                 t,
                 err: true,
                 text: format!(
-                    "ounce: {} MB of output recorded; the rest is not kept",
-                    OUTPUT_LIMIT / (1024 * 1024)
+                    "ounce: {} of output recorded; the rest is not kept",
+                    human_bytes(self.output_limit)
                 ),
             };
             return self.append(|w| &mut w.output, &note);

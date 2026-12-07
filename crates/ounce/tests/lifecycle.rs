@@ -1205,6 +1205,111 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn output_past_the_limit_is_left_out_and_said_so() {
+    let scratch = Scratch::new("output-limit");
+    let run = scratch.init("p").output_limit(2000).start().unwrap();
+    for line in 0..200 {
+        run.write_output(false, format!("line {line} of a very chatty program\n"));
+        run.log([("loss", line as f64)]);
+    }
+    run.write_output(true, "an error at the very end\n");
+    run.finish().unwrap();
+
+    let info = only_run(&Store::at(scratch.store()));
+    let output = info.output().unwrap();
+    let last = output.last().unwrap();
+    assert!(last.err, "the note goes with the errors");
+    assert_eq!(
+        last.text,
+        "ounce: 2.0 kB of output recorded; the rest is not kept"
+    );
+    // Everything before the note is the program's own, in order, and the
+    // file stops within a line or two of the limit.
+    assert!(output.len() > 10 && output.len() < 60, "{}", output.len());
+    for (i, record) in output[..output.len() - 1].iter().enumerate() {
+        assert_eq!(record.text, format!("line {i} of a very chatty program"));
+    }
+    let size = fs::metadata(info.output_path()).unwrap().len();
+    assert!((2000..2300).contains(&size), "{size} bytes");
+    // Only the output was cut short.
+    assert_eq!(info.summary.records, 200);
+    assert_eq!(info.meta.status, Status::Finished);
+}
+
+#[test]
+fn a_program_started_outside_its_repository_still_records_its_code() {
+    // Not under the project's own directory, which is itself a repository.
+    let outside = std::env::temp_dir().join(format!(
+        "ounce-code-dir-{}-{:x}",
+        std::process::id(),
+        nanos()
+    ));
+    let scratch = Scratch(outside);
+    let repo = scratch.0.join("project");
+    let elsewhere = scratch.0.join("scratch");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("train.py"), "lr = 0.1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    fs::write(repo.join("train.py"), "lr = 0.5\n").unwrap();
+
+    let start = |name: &str, code: Option<&Path>| {
+        let mut init = ounce::init("p")
+            .store(scratch.store())
+            .system_interval(None)
+            .name(name)
+            .working_dir(&elsewhere);
+        if let Some(code) = code {
+            init = init.code_dir(code);
+        }
+        init.start().unwrap().finish().unwrap();
+        Store::at(scratch.store()).resolve(name).unwrap()
+    };
+
+    // Where it was started says nothing about the code ...
+    let lost = start("lost", None);
+    assert_eq!(lost.meta.git, None);
+    assert!(!lost.diff_path().exists());
+    // ... where the program lives does.
+    let found = start("found", Some(&repo));
+    let state = found.meta.git.clone().unwrap();
+    assert_eq!(state.commit, commit);
+    assert!(state.dirty && state.patch);
+    assert!(
+        fs::read_to_string(found.diff_path())
+            .unwrap()
+            .contains("+lr = 0.5")
+    );
+    assert_eq!(
+        fs::canonicalize(&found.meta.cwd).unwrap(),
+        fs::canonicalize(&elsewhere).unwrap()
+    );
+
+    // A working directory that is in a repository wins: that is the code
+    // being worked on.
+    let other = scratch.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    fs::write(other.join("a.txt"), "a\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "other"]);
+    let run = ounce::init("p")
+        .store(scratch.store())
+        .system_interval(None)
+        .name("own")
+        .working_dir(&other)
+        .code_dir(&repo)
+        .start()
+        .unwrap();
+    run.finish().unwrap();
+    let own = Store::at(scratch.store()).resolve("own").unwrap();
+    assert_ne!(own.meta.git.unwrap().commit, commit);
+}
+
+#[test]
 fn uncommitted_changes_are_saved_so_the_code_can_be_restored() {
     let scratch = Scratch::new("patch");
     let repo = scratch.0.join("repo");
@@ -1273,6 +1378,16 @@ fn uncommitted_changes_are_saved_so_the_code_can_be_restored() {
     assert!(
         !patch.contains("wider layers"),
         "untracked files are not in it"
+    );
+
+    // Changes already staged for the next commit are uncommitted all the
+    // same, and belong in the patch.
+    git(&repo, &["add", "train.py"]);
+    let staged = start("staged");
+    let patch = fs::read_to_string(staged.diff_path()).unwrap();
+    assert!(
+        patch.contains("+lr = 0.01") && patch.contains("+layers = 4"),
+        "{patch}"
     );
 
     // The patch turns a fresh checkout of the commit into what was run.
