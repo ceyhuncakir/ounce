@@ -370,6 +370,13 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         Table::from_columns(columns).render(&ctx.style)
     )?;
     let mut notes = Vec::new();
+    if let Some(mirror) = store.mirror() {
+        notes.push(format!(
+            "copy of {}, synced {}",
+            mirror.source,
+            fmt::ago(ctx.now, mirror.synced)
+        ));
+    }
     if matched > runs.len() {
         notes.push(format!(
             "{} of {matched} runs shown (-a for all)",

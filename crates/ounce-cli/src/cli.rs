@@ -15,7 +15,9 @@ use crate::glyphs::Look;
         Runs are recorded by the ounce library (Python or Rust) into a .ounce directory.\n\
         This command lists, compares and plots them. There is no server and no account.",
     after_help = "A RUN can be: latest, @N (N-th newest), a run id or name, or a unique prefix of either.\n\
-        Commands that take one run use the latest when none is given.",
+        Commands that take one run use the latest when none is given.\n\n\
+        With --remote gpu:path/to/project, any command reads the runs of that machine:\n\
+        they are copied over ssh with rsync, a little at a time, and read from the copy.",
     propagate_version = true,
     max_term_width = 100
 )]
@@ -23,6 +25,10 @@ pub struct Cli {
     /// Store directory [default: $OUNCE_DIR, else the nearest .ounce here or above]
     #[arg(short = 'd', long, global = true, value_name = "DIR")]
     pub dir: Option<PathBuf>,
+
+    /// Read a store on another machine, as host:path [default: $OUNCE_REMOTE]
+    #[arg(long, global = true, value_name = "WHERE", conflicts_with = "dir")]
+    pub remote: Option<String>,
 
     /// When to use colour
     #[arg(long, global = true, value_enum, default_value_t = ColorWhen::Auto, value_name = "WHEN")]
@@ -90,6 +96,8 @@ pub enum Command {
     /// Open the live dashboard
     #[command(visible_alias = "watch")]
     Ui(UiArgs),
+    /// Bring the local copy of a store on another machine up to date
+    Sync(SyncArgs),
     /// Ask running runs to stop at their next opportunity
     Stop(StopArgs),
     /// Print how to get back the code, packages and command of a run
@@ -363,6 +371,22 @@ pub struct UiArgs {
     /// How often to look for new data, in milliseconds
     #[arg(long, default_value_t = 1000, value_name = "MS")]
     pub interval: u64,
+    /// With --remote: seconds between syncs
+    #[arg(long, default_value_t = 5.0, value_name = "SECONDS")]
+    pub sync_every: f64,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct SyncArgs {
+    /// The store to copy, as host:path [default: --remote or $OUNCE_REMOTE]
+    #[arg(value_name = "WHERE")]
+    pub from: Option<String>,
+    /// Also copy the contents of artifacts
+    #[arg(long)]
+    pub artifacts: bool,
+    /// Keep syncing every so many seconds, until interrupted
+    #[arg(short, long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "5")]
+    pub watch: Option<f64>,
 }
 
 #[derive(Args, Debug)]
@@ -472,6 +496,18 @@ mod tests {
             vec!["ounce", "--dir", "/tmp/x", "--color", "never", "ls"],
             vec!["ounce", "ls", "--dir", "/tmp/x"],
             vec!["ounce", "completions", "zsh"],
+            vec!["ounce", "--remote", "gpu:proj", "ls"],
+            vec![
+                "ounce",
+                "ui",
+                "--remote",
+                "me@gpu:~/proj",
+                "--sync-every",
+                "2",
+            ],
+            vec!["ounce", "sync", "gpu:proj", "--artifacts"],
+            vec!["ounce", "sync", "--remote", "gpu:proj", "--watch"],
+            vec!["ounce", "sync", "gpu:proj", "-w", "30"],
             vec!["ounce", "logs"],
             vec!["ounce", "output", "latest", "-f", "--stderr", "-t"],
             vec!["ounce", "logs", "-n", "5", "--json"],
@@ -508,6 +544,7 @@ mod tests {
             vec!["ounce", "plot", "--smooth", "lots"],
             vec!["ounce", "plot", "--style", "crayon"],
             vec!["ounce", "stop"],
+            vec!["ounce", "--remote", "gpu:proj", "--dir", "/tmp/x", "ls"],
             vec!["ounce", "logs", "--stderr", "--stdout"],
             vec!["ounce", "reproduce", "--diff", "--packages"],
         ] {

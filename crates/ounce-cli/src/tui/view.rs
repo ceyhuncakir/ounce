@@ -111,16 +111,38 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
         .runs()
         .filter(|r| r.status_at(app.now) == Status::Running)
         .count();
-    let left = Line::from(vec![
-        Span::styled(
-            " ounce ",
-            Style::new()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" {}", app.store().root().display()), DIM),
-    ]);
+    let mut left = vec![Span::styled(
+        " ounce ",
+        Style::new()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    match &app.mirror {
+        // A copy of a store on another machine: say whose, and how fresh.
+        Some(mirror) => {
+            left.push(Span::styled(format!(" {}", mirror.source), DIM));
+            let problem = app
+                .sync_problem
+                .as_ref()
+                .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            match problem {
+                Some(problem) => left.push(Span::styled(
+                    format!("{sep}sync failed: {problem}"),
+                    Style::new().fg(Color::Red),
+                )),
+                None => left.push(Span::styled(
+                    format!("{sep}synced {}", fmt::ago(app.now, mirror.synced)),
+                    DIM,
+                )),
+            }
+        }
+        None => left.push(Span::styled(
+            format!(" {}", app.store().root().display()),
+            DIM,
+        )),
+    }
+    let left = Line::from(left);
     buf.set_line(area.x, area.y, &left, area.width);
     let total = app.total_runs();
     let mut right = vec![Span::styled(

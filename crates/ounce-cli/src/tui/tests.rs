@@ -667,6 +667,62 @@ fn a_run_with_a_total_shows_how_far_along_it_is() {
 }
 
 #[test]
+fn a_copy_of_a_remote_store_says_whose_it_is_and_how_fresh() {
+    let fixture = Fixture::new("mirror");
+    fixture.populate();
+    let store = fixture.store();
+    let mut app = fixture.app();
+    let header = |app: &mut App| screen(app).lines().next().unwrap().to_owned();
+    assert!(
+        header(&mut app).contains("/store"),
+        "a local store shows its path"
+    );
+
+    store
+        .set_mirror(&ounce::Mirror {
+            source: "gpu:work/project".into(),
+            synced: ounce::now() - 90.0,
+        })
+        .unwrap();
+    app.refresh_runs().unwrap();
+    let line = header(&mut app);
+    assert!(
+        line.starts_with(" ounce  gpu:work/project · synced 1m ago"),
+        "{line}"
+    );
+    assert!(!line.contains("/store"), "{line}");
+
+    // A sync that is failing in the background is said, not hidden.
+    let problem = std::sync::Arc::new(std::sync::Mutex::new(None));
+    app.sync_problem = Some(std::sync::Arc::clone(&problem));
+    assert!(header(&mut app).contains("synced 1m ago"));
+    *problem.lock().unwrap() = Some("cannot reach gpu:work/project: timed out".to_owned());
+    let line = header(&mut app);
+    assert!(
+        line.contains("gpu:work/project · sync failed: cannot reach gpu:work/project: timed out"),
+        "{line}"
+    );
+    *problem.lock().unwrap() = None;
+    assert!(header(&mut app).contains("synced 1m ago"));
+
+    // Runs in a copy are judged as of the sync: nothing here can know that
+    // a run over there has since died.
+    let live = fixture.start("still-going");
+    live.log([("loss", 1.0)]);
+    live.flush().unwrap();
+    store
+        .set_mirror(&ounce::Mirror {
+            source: "gpu:work/project".into(),
+            synced: ounce::now(),
+        })
+        .unwrap();
+    app.refresh_runs().unwrap();
+    app.now += 3600.0;
+    assert!(screen(&mut app).contains("still-going running"));
+    live.finish().unwrap();
+}
+
+#[test]
 fn the_style_key_redraws_everything_in_the_next_style() {
     let fixture = Fixture::new("style");
     fixture.populate();

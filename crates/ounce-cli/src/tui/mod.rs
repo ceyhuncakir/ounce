@@ -4,6 +4,8 @@ mod app;
 mod view;
 
 use std::io::{self, IsTerminal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -12,7 +14,50 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use crate::Ctx;
 use crate::cli::UiArgs;
+use crate::remote::{Remote, SyncOptions};
 use app::App;
+
+/// Keeps the local copy of a store on another machine up to date while the
+/// dashboard is open. The dashboard itself only ever reads the copy.
+struct Syncing {
+    /// What went wrong with the latest sync, if it failed.
+    problem: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Syncing {
+    fn start(remote: Remote, every: Duration) -> Syncing {
+        let problem = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, stopped) = (Arc::clone(&problem), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            loop {
+                // Sleep in short naps, to end promptly with the dashboard.
+                let until = Instant::now() + every;
+                while Instant::now() < until {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // The screen belongs to the dashboard: nothing may prompt.
+                let result = remote.sync(SyncOptions {
+                    unattended: true,
+                    ..SyncOptions::default()
+                });
+                let mut problem = shared.lock().unwrap_or_else(|p| p.into_inner());
+                *problem = result.err().map(|e| format!("{e:#}"));
+            }
+        });
+        Syncing { problem, stop }
+    }
+}
+
+impl Drop for Syncing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 pub fn run(ctx: &mut Ctx<'_>, args: &UiArgs) -> Result<()> {
     if !io::stdout().is_terminal() {
@@ -23,6 +68,16 @@ pub fn run(ctx: &mut Ctx<'_>, args: &UiArgs) -> Result<()> {
     let store = ctx.store()?;
     let mut app = App::new(store, args.filter.clone())?;
     app.look = ctx.look;
+    if !args.sync_every.is_finite() || args.sync_every <= 0.0 {
+        bail!("--sync-every takes a positive number of seconds");
+    }
+    let syncing = ctx.link.as_ref().map(|link| {
+        Syncing::start(
+            link.remote.clone(),
+            Duration::from_secs_f64(args.sync_every.clamp(0.5, 3600.0)),
+        )
+    });
+    app.sync_problem = syncing.as_ref().map(|s| Arc::clone(&s.problem));
     let interval = Duration::from_millis(args.interval.clamp(100, 60_000));
     // `try_init` switches to the alternate screen and installs a panic hook
     // that restores the terminal first, so a bug cannot leave it unusable.

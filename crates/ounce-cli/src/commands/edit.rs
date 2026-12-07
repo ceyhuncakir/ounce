@@ -16,7 +16,7 @@ use crate::commands::status_paint;
 use crate::fmt;
 
 pub fn tag(ctx: &mut Ctx<'_>, args: &TagArgs) -> Result<()> {
-    let run = ctx.store()?.resolve(&args.run)?;
+    let run = ctx.own_store("tag the run")?.resolve(&args.run)?;
     for tag in &args.tags {
         if tag.trim().is_empty() || tag.contains(',') || tag.chars().any(char::is_control) {
             bail!("'{tag}' cannot be a tag: tags are short words without commas");
@@ -47,7 +47,7 @@ pub fn tag(ctx: &mut Ctx<'_>, args: &TagArgs) -> Result<()> {
 }
 
 pub fn note(ctx: &mut Ctx<'_>, args: &NoteArgs) -> Result<()> {
-    let run = ctx.store()?.resolve(&args.run)?;
+    let run = ctx.own_store("set the notes")?.resolve(&args.run)?;
     let meta = update_meta(&run.dir, |meta| meta.notes = args.text.trim().to_owned())?;
     writeln!(
         ctx.out,
@@ -67,14 +67,14 @@ pub fn rename(ctx: &mut Ctx<'_>, args: &RenameArgs) -> Result<()> {
     if name.is_empty() || name.chars().any(char::is_control) {
         bail!("a run name must be visible text on one line");
     }
-    let run = ctx.store()?.resolve(&args.run)?;
+    let run = ctx.own_store("rename the run")?.resolve(&args.run)?;
     update_meta(&run.dir, |meta| meta.name = name.to_owned())?;
     writeln!(ctx.out, "{} is now {name}", run.meta.name)?;
     Ok(())
 }
 
 pub fn rm(ctx: &mut Ctx<'_>, args: &RmArgs) -> Result<()> {
-    let store = ctx.store()?;
+    let store = ctx.own_store("delete runs")?;
     let all = store.runs()?;
     let mut doomed: Vec<&RunInfo> = Vec::new();
     for reference in &args.runs {
@@ -150,7 +150,9 @@ pub fn rm(ctx: &mut Ctx<'_>, args: &RmArgs) -> Result<()> {
 }
 
 pub fn gc(ctx: &mut Ctx<'_>, args: &GcArgs) -> Result<()> {
-    let freed = ctx.store()?.gc(Duration::from_secs(args.grace))?;
+    let freed = ctx
+        .own_store("collect garbage")?
+        .gc(Duration::from_secs(args.grace))?;
     writeln!(
         ctx.out,
         "removed {} unreferenced object{}, freed {}",
@@ -203,7 +205,27 @@ pub fn stop(ctx: &mut Ctx<'_>, args: &StopArgs) -> Result<()> {
     }
     let reason = args.reason.as_deref().unwrap_or("").trim();
     for run in &runs {
-        run.request_stop(reason)?;
+        match (store.mirror(), &ctx.link) {
+            (None, _) => run.request_stop(reason)?,
+            // The run is on another machine: the request has to get there.
+            // It is the one thing ever written to the original.
+            (Some(_), Some(link)) => {
+                let request = ounce::StopRequest {
+                    t: ounce::now(),
+                    reason: reason.to_owned(),
+                };
+                link.remote.send_to_run(
+                    &run.meta.id,
+                    "stop.json",
+                    &serde_json::to_vec(&request)?,
+                )?;
+            }
+            (Some(mirror), None) => bail!(
+                "this is a copy of {src}; to stop a run there: ounce --remote {src} stop {}",
+                run.meta.id,
+                src = mirror.source
+            ),
+        }
         writeln!(ctx.out, "asked {} ({}) to stop", run.meta.name, run.meta.id)?;
     }
     if !args.wait {
@@ -222,6 +244,7 @@ pub fn stop(ctx: &mut Ctx<'_>, args: &StopArgs) -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(args.timeout);
     let mut waiting: Vec<RunInfo> = runs;
     loop {
+        ctx.refresh()?;
         let mut still = Vec::new();
         for run in waiting {
             let fresh = store.run(&run.meta.id)?;

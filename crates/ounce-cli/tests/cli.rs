@@ -148,11 +148,21 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.bare(&[]);
+        command.arg("--dir").arg(self.store_dir()).args(args);
+        command
+    }
+
+    /// The command without a store named: for the ones that find it
+    /// themselves, or read one somewhere else.
+    fn bare(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ounce"));
         command
-            .arg("--dir")
-            .arg(self.store_dir())
             .args(args)
+            .env_remove("OUNCE_REMOTE")
+            .env_remove("OUNCE_SSH")
+            // Copies of remote stores go here, not into the real cache.
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env_remove("OUNCE_DIR")
             .env_remove("NO_COLOR")
             // The drawing style follows these; pin them down.
@@ -799,6 +809,211 @@ fn logs_progress_stop_and_reproduce() {
         .fails_with("no run matches");
     // Ended runs have no time left.
     assert!(!fixture.run(&["ls"]).ok().contains("LEFT"));
+}
+
+/// Stands in for ssh: rsync hands it a host and a command, and it runs the
+/// command right here. Everything else is as it would be across machines.
+fn fake_ssh(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-ssh");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/hosts-reached\"\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn a_store_on_another_machine_is_read_through_a_copy() {
+    let fixture = Fixture::new("remote");
+    let ssh = fake_ssh(&fixture.dir);
+    // "Over there": a project directory with its store.
+    let project = fixture.dir.join("far/project");
+    let far = project.join(".ounce");
+    let start = |name: &str| {
+        ounce::init("text")
+            .store(&far)
+            .name(name)
+            .capture_git(false)
+            .system_interval(None)
+            .flush_interval(Duration::from_millis(5))
+            .start()
+            .unwrap()
+    };
+    let done = start("done");
+    for step in 0..30u64 {
+        done.log([("loss", 1.0 / (step as f64 + 1.0))]);
+    }
+    let weights = fixture.dir.join("weights.bin");
+    fs::write(&weights, b"0123456789").unwrap();
+    done.log_artifact(&weights, ArtifactOptions::named("model"))
+        .unwrap();
+    done.finish().unwrap();
+    let live = start("live");
+    live.log([("loss", 0.5)]);
+    live.write_output(false, "first line\n");
+    live.flush().unwrap();
+
+    let there = format!("gpu:{}", project.display());
+    let remote = |args: &[&str]| {
+        let mut command = fixture.bare(&["--remote", &there]);
+        command.args(args).env("OUNCE_SSH", &ssh);
+        command
+    };
+    let run = |args: &[&str]| finish(remote(args));
+
+    // Any reading command works, on a copy that says it is one.
+    let table = run(&["ls"]).ok();
+    assert_eq!(first_columns(&table, 1), ["live", "done"], "{table}");
+    assert!(
+        table.contains("running") && table.contains("finished"),
+        "{table}"
+    );
+    assert!(
+        table.contains(&format!("copy of {there}, synced just now")),
+        "{table}"
+    );
+    assert!(
+        run(&["show", "done"])
+            .ok()
+            .contains("step     29 (30 log calls)")
+    );
+    assert!(
+        run(&["plot", "done", "--style", "ascii"])
+            .ok()
+            .contains("30 points")
+    );
+    assert_eq!(run(&["logs", "live"]).ok(), "first line\n");
+    assert_eq!(run(&["history", "done", "--csv"]).ok().lines().count(), 31);
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("hosts-reached"))
+            .unwrap()
+            .lines()
+            .next(),
+        Some("gpu"),
+        "it went through the remote shell"
+    );
+    // The original was only read.
+    assert!(!far.join("mirror.json").exists());
+    let copies: Vec<PathBuf> = fs::read_dir(fixture.dir.join("cache/ounce/remotes"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join("runs").is_dir())
+        .collect();
+    assert_eq!(copies.len(), 1, "one copy, reused by every command");
+
+    // What is logged over there shows up at the next command.
+    for _ in 0..10 {
+        live.log([("loss", 0.25)]);
+    }
+    live.write_output(false, "second line\n");
+    live.flush().unwrap();
+    let listed: Value = serde_json::from_str(&run(&["ls", "--json"]).ok()).unwrap();
+    assert_eq!(listed[0]["name"], "live");
+    assert_eq!(listed[0]["step"], 10);
+    assert_eq!(run(&["logs", "live"]).ok(), "first line\nsecond line\n");
+
+    // A follower keeps up across machines, and ends when the run does.
+    let follower = {
+        let mut command = remote(&["logs", "live", "-f"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    // The copy is not to be edited: the next sync would undo it.
+    run(&["tag", "done", "nice"]).fails_with("this is a copy of gpu:");
+    run(&["rm", "done", "-y"]).fails_with("delete runs there");
+    assert!(!done_has_tag(&far), "and the original was not touched");
+
+    // Stopping is the exception: the request is carried over.
+    assert!(!live.should_stop());
+    let asked = run(&["stop", "live", "-m", "from afar"]).ok();
+    assert!(asked.starts_with("asked live ("), "{asked}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !live.should_stop() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(live.stop_reason().as_deref(), Some("from afar"));
+    live.write_output(false, "stopping\n");
+    live.finish().unwrap();
+    let followed = follower.wait_with_output().unwrap();
+    assert!(
+        followed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&followed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&followed.stdout),
+        "first line\nsecond line\nstopping\n"
+    );
+    assert!(run(&["ls", "-s", "stopped"]).ok().contains("live"));
+
+    // Artifacts: the record always, the contents when asked for.
+    assert!(run(&["artifacts", "done"]).ok().contains("model"));
+    let fetched = fixture.dir.join("fetched.bin");
+    run(&[
+        "get",
+        "model",
+        "-r",
+        "done",
+        "-o",
+        fetched.to_str().unwrap(),
+    ])
+    .ok();
+    assert_eq!(fs::read(&fetched).unwrap(), b"0123456789");
+
+    // A run deleted over there goes here too.
+    let mut delete = fixture.bare(&["--dir", far.to_str().unwrap(), "rm", "live", "-y"]);
+    delete.env("OUNCE_SSH", &ssh);
+    finish(delete).ok();
+    assert_eq!(first_columns(&run(&["ls"]).ok(), 1), ["done"]);
+
+    // `sync` on its own, the environment variable, and a plain path.
+    let mut sync = fixture.bare(&["sync", &there]);
+    sync.env("OUNCE_SSH", &ssh);
+    let synced = finish(sync).ok();
+    assert!(
+        synced.starts_with(&format!("1 run from {there}\n")),
+        "{synced}"
+    );
+    assert!(
+        synced.contains("read them with: ounce --remote gpu:"),
+        "{synced}"
+    );
+    let mut by_env = fixture.bare(&["ls"]);
+    by_env.env("OUNCE_SSH", &ssh).env("OUNCE_REMOTE", &there);
+    assert_eq!(first_columns(&finish(by_env).ok(), 1), ["done"]);
+    // A store named outright wins over the variable.
+    let mut local = fixture.bare(&["--dir", far.to_str().unwrap(), "ls"]);
+    local.env("OUNCE_REMOTE", "nowhere:at/all");
+    assert!(!finish(local).ok().contains("copy of"));
+    // No host: a directory on this machine, a mounted disk for instance.
+    let by_path = finish(fixture.bare(&["--remote", project.to_str().unwrap(), "ls"])).ok();
+    assert_eq!(first_columns(&by_path, 1), ["done"]);
+    assert!(
+        by_path.contains(&format!("copy of {}", project.display())),
+        "{by_path}"
+    );
+
+    // Problems are said plainly.
+    let mut missing = fixture.bare(&["--remote", "gpu:/no/such/place", "ls"]);
+    missing.env("OUNCE_SSH", &ssh);
+    finish(missing).fails_with("there is no ounce store at gpu:/no/such/place");
+    let mut unreachable = fixture.bare(&["--remote", &there, "ls"]);
+    unreachable.env("OUNCE_SSH", "false");
+    finish(unreachable).fails_with(&format!("cannot reach {there}"));
+    finish(fixture.bare(&["sync"])).fails_with("which store?");
+}
+
+fn done_has_tag(store: &Path) -> bool {
+    Store::at(store)
+        .resolve("done")
+        .is_ok_and(|run| !run.meta.tags.is_empty())
 }
 
 #[test]

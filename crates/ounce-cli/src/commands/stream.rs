@@ -181,9 +181,14 @@ fn write_records(ctx: &mut Ctx<'_>, records: &[Record], as_json: bool) -> Result
     Ok(())
 }
 
-/// Whether the run could still produce more data.
-fn still_running(run: &RunInfo) -> bool {
-    RunInfo::load(&run.dir).is_ok_and(|fresh| fresh.status() == Status::Running)
+/// Whether the run could still produce more data. Looks afresh, and for a
+/// run on another machine brings the local copy up to date first.
+fn still_running(ctx: &mut Ctx<'_>, run: &RunInfo) -> Result<bool> {
+    ctx.refresh()?;
+    Ok(ctx
+        .store()?
+        .run(&run.meta.id)
+        .is_ok_and(|fresh| fresh.status() == Status::Running))
 }
 
 pub fn history(ctx: &mut Ctx<'_>, args: &HistoryArgs) -> Result<()> {
@@ -230,7 +235,7 @@ pub fn history(ctx: &mut Ctx<'_>, args: &HistoryArgs) -> Result<()> {
     if args.follow {
         loop {
             ctx.out.flush()?;
-            let running = still_running(&run);
+            let running = still_running(ctx, &run)?;
             let chunk = tail.read()?;
             let new = parse_records(&chunk.bytes);
             selector.learn(&new);
@@ -320,7 +325,7 @@ pub fn events(ctx: &mut Ctx<'_>, args: &EventsArgs) -> Result<()> {
     if args.follow {
         loop {
             ctx.out.flush()?;
-            let running = still_running(&run);
+            let running = still_running(ctx, &run)?;
             let new = wanted(parse_jsonl(&tail.read()?.bytes));
             write_events(ctx, &new, args.json)?;
             if !running {
@@ -392,7 +397,7 @@ pub fn logs(ctx: &mut Ctx<'_>, args: &LogsArgs) -> Result<()> {
     if args.follow {
         loop {
             ctx.out.flush()?;
-            let running = still_running(&run);
+            let running = still_running(ctx, &run)?;
             let new = wanted(parse_jsonl(&tail.read()?.bytes));
             write_output(ctx, &new, args)?;
             if !running {

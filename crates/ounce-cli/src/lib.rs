@@ -9,6 +9,7 @@ pub mod cli;
 mod commands;
 pub mod fmt;
 pub mod glyphs;
+pub mod remote;
 pub mod series;
 pub mod style;
 mod tui;
@@ -38,6 +39,8 @@ pub struct Ctx<'a> {
     pub dir: Option<PathBuf>,
     /// Whether a person is there to answer a question.
     pub interactive: bool,
+    /// The store on another machine that `dir` is the local copy of.
+    pub link: Option<remote::Link>,
 }
 
 impl Ctx<'_> {
@@ -48,6 +51,37 @@ impl Ctx<'_> {
     /// Cut text to at most `max` cells.
     pub fn truncate(&self, text: &str, max: usize) -> String {
         self.glyphs().truncate(text, max)
+    }
+
+    /// Before looking at a store again for news: if it is a copy of one on
+    /// another machine, bring the copy up to date first.
+    pub fn refresh(&mut self) -> Result<()> {
+        match &mut self.link {
+            Some(link) => link.refresh(),
+            None => Ok(()),
+        }
+    }
+
+    /// Read from the store on another machine that the command line (or,
+    /// failing that, `remote_default`) names: copy it over, and point this
+    /// command at the copy.
+    fn attach_remote(&mut self, cli: &Cli, remote_default: Option<String>) -> Result<()> {
+        // `ounce sync` does its own syncing, and says what it did.
+        if matches!(cli.command, Command::Sync(_)) || cli.dir.is_some() {
+            return Ok(());
+        }
+        let Some(spec) = cli.remote.clone().or(remote_default) else {
+            return Ok(());
+        };
+        let remote = remote::Remote::parse(&spec, &remote::cache_dir())?;
+        remote.sync(remote::SyncOptions {
+            // Fetching an artifact needs its contents, not just its record.
+            artifacts: matches!(cli.command, Command::Get(_)),
+            unattended: false,
+        })?;
+        self.dir = Some(remote.mirror().to_path_buf());
+        self.link = Some(remote::Link::new(remote));
+        Ok(())
     }
 }
 
@@ -68,6 +102,7 @@ pub fn run(cli: &Cli, ctx: &mut Ctx<'_>) -> Result<()> {
         Command::Artifacts(args) => commands::artifacts::artifacts(ctx, args),
         Command::Get(args) => commands::artifacts::get(ctx, args),
         Command::Ui(args) => tui::run(ctx, args),
+        Command::Sync(args) => commands::sync::sync(ctx, args, cli.remote.as_deref()),
         Command::Tag(args) => commands::edit::tag(ctx, args),
         Command::Note(args) => commands::edit::note(ctx, args),
         Command::Rename(args) => commands::edit::rename(ctx, args),
@@ -145,8 +180,16 @@ where
         now: ounce::now(),
         dir: cli.dir.clone(),
         interactive: io::stdin().is_terminal() && io::stderr().is_terminal(),
+        link: None,
     };
-    let result = run(&cli, &mut ctx).and_then(|()| out.flush().map_err(Into::into));
+    let remote_default = std::env::var(remote::ENV_REMOTE)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let result = ctx
+        .attach_remote(&cli, remote_default)
+        .and_then(|()| run(&cli, &mut ctx))
+        .and_then(|()| ctx.out.flush().map_err(Into::into));
+    drop(ctx);
     match result {
         Ok(()) => 0,
         // `ounce ls | head` closing the pipe early is not a failure.
@@ -173,7 +216,10 @@ pub fn run_captured(args: &[&str], width: usize, color: bool) -> Result<String> 
         now: ounce::now(),
         dir: cli.dir.clone(),
         interactive: false,
+        link: None,
     };
+    ctx.attach_remote(&cli, None)?;
     run(&cli, &mut ctx)?;
+    drop(ctx);
     Ok(String::from_utf8_lossy(&out).into_owned())
 }

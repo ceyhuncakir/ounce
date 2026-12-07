@@ -1,11 +1,12 @@
 //! What the dashboard knows and how keys change it. Nothing here draws.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use ounce::{
-    ArtifactRecord, EventRecord, OutputRecord, RunInfo, Scalars, Status, Store, Tail, TensorRecord,
-    parse_jsonl,
+    ArtifactRecord, EventRecord, Mirror, OutputRecord, RunInfo, Scalars, Status, Store, Tail,
+    TensorRecord, parse_jsonl,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -202,6 +203,12 @@ pub(crate) struct App {
     pub grid: Grid,
     pub runs_page: usize,
     pub now: f64,
+    /// Set when the store is a copy of one on another machine: where the
+    /// original is and when the copy was last brought up to date.
+    pub mirror: Option<Mirror>,
+    /// Why the latest sync failed, if one is being kept up in the
+    /// background and it did.
+    pub sync_problem: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl App {
@@ -234,6 +241,8 @@ impl App {
             grid: Grid { cols: 1, rows: 1 },
             runs_page: 10,
             now: ounce::now(),
+            mirror: None,
+            sync_problem: None,
         };
         app.refresh_runs()?;
         app.refresh_data();
@@ -254,6 +263,7 @@ impl App {
         let held = (self.cursor > 0)
             .then(|| self.current().map(|r| r.meta.id.clone()))
             .flatten();
+        self.mirror = self.store.mirror();
         self.all = filter_runs(self.store.runs()?, &self.filter, self.now)?;
         self.apply_run_filter(held);
         self.pinned

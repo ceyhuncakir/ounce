@@ -7,6 +7,7 @@ pub mod plot;
 pub mod reproduce;
 pub mod show;
 pub mod stream;
+pub mod sync;
 pub mod weights;
 
 use anyhow::{Result, bail};
@@ -20,6 +21,19 @@ impl Ctx<'_> {
     /// The store this command works on.
     pub(crate) fn store(&self) -> Result<Store> {
         Ok(Store::find(self.dir.as_deref())?)
+    }
+
+    /// The store, for a command that changes it. A copy of a store from
+    /// another machine is not to be changed: the next sync would undo it.
+    pub(crate) fn own_store(&self, action: &str) -> Result<Store> {
+        let store = self.store()?;
+        if let Some(mirror) = store.mirror() {
+            bail!(
+                "this is a copy of {}; {action} there, on the machine that has the runs",
+                mirror.source
+            );
+        }
+        Ok(store)
     }
 
     /// The run a command should act on: the reference given, or the newest.
