@@ -256,7 +256,7 @@ Measured on this project's development machine with `scripts/bench.py` (Linux, P
 | On disk | 92 bytes per call |
 | `ounce ls` (native binary) | 0.9 ms |
 | `ounce ls` (through Python) | 27 ms, nearly all interpreter start-up |
-| `ounce plot` of the million-step run | 0.26 s |
+| `ounce plot` of the million-step run, in any style | 0.28 s |
 | Dashboard redraw with three million-point charts | 0.1 to 0.3 s |
 | Statistics of a 100-million-value tensor (`log_histogram`) | 0.37 s |
 
