@@ -88,6 +88,65 @@ impl MetricSummary {
     }
 }
 
+/// The step a run had reached at one moment: Unix seconds, then the step.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Mark(pub f64, pub u64);
+
+/// A few such moments: enough to tell how fast a run is going without
+/// reading its history.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Pace {
+    /// The first log call of the current stretch of work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Mark>,
+    /// The start of the window before the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    older: Option<Mark>,
+    /// The start of the current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newer: Option<Mark>,
+    /// The most recent log call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Mark>,
+}
+
+impl Pace {
+    /// Seconds per window. "Lately" means the last one to two of these.
+    const WINDOW: f64 = 30.0;
+
+    pub(crate) fn tick(&mut self, step: u64, t: f64) {
+        let mark = Mark(t, step);
+        match self.newer {
+            None => {
+                self.first = Some(mark);
+                self.newer = Some(mark);
+            }
+            Some(Mark(since, _)) if t - since >= Self::WINDOW => {
+                self.older = self.newer;
+                self.newer = Some(mark);
+            }
+            Some(_) => {}
+        }
+        self.last = Some(mark);
+    }
+
+    fn rate(from: Mark, to: Mark) -> Option<f64> {
+        let (seconds, steps) = (to.0 - from.0, to.1 as f64 - from.1 as f64);
+        (seconds > 0.0 && steps > 0.0).then(|| steps / seconds)
+    }
+
+    /// Steps per second lately. `None` until two log calls lie apart in
+    /// both time and step.
+    pub fn recent(&self) -> Option<f64> {
+        Pace::rate(self.older.or(self.first)?, self.last?)
+    }
+
+    /// Steps per second over the whole stretch of work.
+    pub fn overall(&self) -> Option<f64> {
+        Pace::rate(self.first?, self.last?)
+    }
+}
+
 /// The digest written to `summary.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Summary {
@@ -107,6 +166,9 @@ pub struct Summary {
     pub records: u64,
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricSummary>,
+    /// How fast the run has been going.
+    #[serde(default)]
+    pub pace: Pace,
 }
 
 impl Summary {
@@ -126,9 +188,11 @@ impl Summary {
         let mut records = 0;
         let mut last_step = self.step;
         let metrics = &mut self.metrics;
-        for_each_scalar_line(bytes, |step, _t, values| {
+        let pace = &mut self.pace;
+        for_each_scalar_line(bytes, |step, t, values| {
             records += 1;
             last_step = Some(step);
+            pace.tick(step, t);
             for (name, v) in values {
                 match metrics.get_mut(name.as_ref()) {
                     Some(m) => m.update(step, *v),
@@ -219,6 +283,42 @@ mod tests {
         assert!(back.last.0.is_nan());
         assert_eq!(back.min(), None);
         assert_eq!(back.nonfinite, 1);
+    }
+
+    #[test]
+    fn pace_tells_recent_speed_from_overall_speed() {
+        let mut pace = Pace::default();
+        assert_eq!((pace.recent(), pace.overall()), (None, None));
+        pace.tick(0, 1000.0);
+        assert_eq!(pace.recent(), None, "one moment is not a speed");
+        // Ten steps a second for a minute and a half ...
+        for i in 1..=900u64 {
+            pace.tick(i, 1000.0 + i as f64 / 10.0);
+        }
+        assert!((pace.recent().unwrap() - 10.0).abs() < 1e-9);
+        assert!((pace.overall().unwrap() - 10.0).abs() < 1e-9);
+        // ... then one a second.
+        for i in 1..=120u64 {
+            pace.tick(900 + i, 1090.0 + i as f64);
+        }
+        let (recent, overall) = (pace.recent().unwrap(), pace.overall().unwrap());
+        assert!((recent - 1.0).abs() < 1e-9, "recent {recent}");
+        assert!(overall > 4.0 && overall < 5.0, "overall {overall}");
+        // "Lately" never reaches back further than two windows.
+        let Mark(from, _) = pace.older.unwrap();
+        let Mark(to, _) = pace.last.unwrap();
+        assert!(to - from <= 2.0 * Pace::WINDOW + 1.0, "{} s", to - from);
+        // Steps that do not advance, or go backwards, are no speed at all.
+        let mut stuck = Pace::default();
+        stuck.tick(5, 0.0);
+        stuck.tick(5, 10.0);
+        assert_eq!(stuck.recent(), None);
+        stuck.tick(3, 20.0);
+        assert_eq!(stuck.overall(), None);
+        // It survives a round trip through the digest file.
+        let text = serde_json::to_string(&pace).unwrap();
+        assert_eq!(serde_json::from_str::<Pace>(&text).unwrap(), pace);
+        assert_eq!(serde_json::to_string(&Pace::default()).unwrap(), "{}");
     }
 
     #[test]

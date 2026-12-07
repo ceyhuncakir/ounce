@@ -23,7 +23,9 @@ import json
 import os
 import platform
 import sys
+import threading
 import time
+import traceback as _traceback
 import weakref
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
@@ -45,6 +47,7 @@ __all__ = [
     "log_artifact",
     "log_histogram",
     "log_weights",
+    "should_stop",
     "unwatch",
     "watch",
 ]
@@ -339,9 +342,13 @@ class _Disabled:
     dir = None
     store = None
     active = False
+    stop_reason = None
 
     def __init__(self) -> None:
         self._step = -1
+
+    def should_stop(self) -> bool:
+        return False
 
     @property
     def step(self) -> Optional[int]:
@@ -362,6 +369,80 @@ class _Disabled:
         return lambda *args, **kwargs: None
 
 
+class _Tee:
+    """Stands in for ``sys.stdout`` or ``sys.stderr`` while a run records
+    what the program prints: everything goes on to the real stream, and the
+    run gets a copy.
+
+    Only ``write`` is its own. Everything else (``flush``, ``isatty``,
+    ``fileno``, ``encoding``) is the real stream's, so progress bars and
+    colours behave as they would without it.
+    """
+
+    def __init__(self, stream: Any, sink: Any) -> None:
+        self._stream = stream
+        self._sink = sink
+
+    def write(self, text: Any) -> Any:
+        written = self._stream.write(text)
+        sink = self._sink
+        if sink is not None and text:
+            try:
+                sink(text if isinstance(text, str) else bytes(text).decode("utf-8", "replace"))
+            except Exception:
+                pass  # recording must never break printing
+        return written
+
+    def writelines(self, lines: Iterable[Any]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._stream)
+
+
+def _capture_console(raw: Any) -> list:
+    """Start copying what is printed to ``raw``. Returns what
+    :func:`_release_console` needs to undo it."""
+    tees = []
+    for name, err in (("stdout", False), ("stderr", True)):
+        stream = getattr(sys, name, None)
+        if stream is None or not hasattr(stream, "write"):
+            continue  # a windowed program has no console at all
+        tee = _Tee(stream, lambda text, err=err: raw.write_output(err, text))
+        setattr(sys, name, tee)
+        tees.append((name, tee))
+    return tees
+
+
+def _release_console(tees: list) -> None:
+    for name, tee in tees:
+        tee._sink = None
+        # Something else may have wrapped the stream since; then the tee
+        # stays where it is, passing text through and keeping no copy.
+        if getattr(sys, name, None) is tee:
+            setattr(sys, name, tee._stream)
+
+
+def _installed_packages() -> str:
+    """Every installed distribution as ``name==version``, one per line: what
+    ``pip install -r`` needs to bring the same versions back."""
+    from importlib import metadata
+
+    found = {}
+    for dist in metadata.distributions():
+        try:
+            name, version = dist.metadata["Name"], dist.version
+        except Exception:
+            continue
+        if name and version:
+            found.setdefault(name.lower().replace("_", "-"), f"{name}=={version}")
+    return "".join(f"{line}\n" for _, line in sorted(found.items()))
+
+
 @dataclasses.dataclass
 class _Watch:
     model: Any
@@ -380,6 +461,10 @@ class Run:
         self._watched: list = []
         self._finished = False
         self._started = time.time()
+        self._tees: list = []
+        self._packages: Optional[threading.Thread] = None
+        self._total_steps: Optional[int] = None
+        self._told_to_stop = False
         self.config = Config(config, raw.set_config)
         self.summary = Config({}, raw.set_summary)
 
@@ -410,6 +495,49 @@ class Run:
     @property
     def disabled(self) -> bool:
         return isinstance(self._raw, _Disabled)
+
+    @property
+    def total_steps(self) -> Optional[int]:
+        """How many steps the run means to take. With it, ``ounce ls`` and
+        the dashboard show how far along the run is and when it will be
+        done. Can be set, or corrected, at any time."""
+        return self._total_steps
+
+    @total_steps.setter
+    def total_steps(self, steps: int) -> None:
+        steps = int(steps)
+        if steps < 0:
+            raise ValueError("total_steps cannot be negative")
+        self._total_steps = steps
+        self._raw.set_total_steps(steps)
+
+    # -- stopping -----------------------------------------------------------
+
+    def should_stop(self) -> bool:
+        """Whether someone ran ``ounce stop`` on this run.
+
+        Ask once per step, or per epoch, and leave the loop when the answer
+        is yes::
+
+            for batch in data:
+                train(batch)
+                if run.should_stop():
+                    break
+            save_checkpoint()
+
+        It costs next to nothing to call. A run that ends normally after
+        being told yes is recorded as ``stopped`` instead of ``finished``.
+        """
+        if self._raw.should_stop():
+            self._told_to_stop = True
+            return True
+        return False
+
+    @property
+    def stop_reason(self) -> Optional[str]:
+        """The reason given to ``ounce stop``, or ``None`` if nobody asked
+        the run to stop."""
+        return self._raw.stop_reason
 
     def __repr__(self) -> str:
         return f"<ounce.Run {self.name} ({self.id}) project={self.project!r}>"
@@ -577,6 +705,13 @@ class Run:
         self._watched = []
         if _active is self:
             _active = None
+        _release_console(self._tees)
+        self._tees = []
+        if self._packages is not None:
+            # Listing the installed packages takes a moment; a script that is
+            # over sooner than that should still get its list.
+            self._packages.join(timeout=10)
+            self._packages = None
         try:
             self._raw.finish(status, error)
         finally:
@@ -584,7 +719,10 @@ class Run:
             if not self._quiet and not self.disabled:
                 step = self.step
                 steps = f", {step + 1:,} steps" if step is not None else ""
-                _say(f"{self.name} {status} after {_duration(time.time() - self._started)}{steps} · ounce show {self.id}")
+                # Ending in good order after being told to stop is recorded
+                # as stopped; say what was recorded.
+                how = "stopped" if status == "finished" and self._told_to_stop else status
+                _say(f"{self.name} {how} after {_duration(time.time() - self._started)}{steps} · ounce show {self.id}")
 
     def __enter__(self) -> "Run":
         return self
@@ -595,6 +733,14 @@ class Run:
         elif issubclass(exc_type, KeyboardInterrupt):
             self.finish("interrupted")
         else:
+            if self._tees:
+                # Python prints the traceback after this block has ended and
+                # the recording with it, so it is put on record here.
+                try:
+                    text = "".join(_traceback.format_exception(exc_type, exc, traceback))
+                    self._raw.write_output(True, text)
+                except Exception:
+                    pass
             self.finish("failed", _describe(exc_type, exc))
 
 
@@ -629,13 +775,16 @@ def _finish_all(status: str = "finished", error: Optional[str] = None) -> None:
 
 
 def _excepthook(exc_type: Any, exc: Any, traceback: Any) -> None:
-    # An uncaught exception ends the script: record why before atexit would
-    # mark the runs as finished.
-    if issubclass(exc_type, KeyboardInterrupt):
-        _finish_all("interrupted")
-    else:
-        _finish_all("failed", _describe(exc_type, exc))
-    _previous_excepthook(exc_type, exc, traceback)
+    # An uncaught exception ends the script. Let the traceback be printed
+    # first, while what is printed is still being recorded; then record why
+    # the runs ended, before atexit would mark them as finished.
+    try:
+        _previous_excepthook(exc_type, exc, traceback)
+    finally:
+        if issubclass(exc_type, KeyboardInterrupt):
+            _finish_all("interrupted")
+        else:
+            _finish_all("failed", _describe(exc_type, exc))
 
 
 def _after_fork_in_child() -> None:
@@ -649,6 +798,10 @@ def _after_fork_in_child() -> None:
             pass
         run._finished = True
         run._watched = []
+        # The streams are the child's own now: stop copying, keep printing.
+        _release_console(run._tees)
+        run._tees = []
+        run._packages = None
     _live.clear()
     _active = None
 
@@ -669,7 +822,12 @@ def _install_hooks() -> None:
 
 
 def _environment() -> dict:
-    env = {"python": platform.python_version(), "ounce": __version__}
+    env = {
+        "python": platform.python_version(),
+        "executable": sys.executable or "",
+        "platform": platform.platform(),
+        "ounce": __version__,
+    }
     for name in _KNOWN_LIBRARIES:
         module = sys.modules.get(name)
         version = getattr(module, "__version__", None)
@@ -689,9 +847,12 @@ def init(
     id: Optional[str] = None,
     resume: Union[bool, str] = False,
     mode: Optional[str] = None,
+    total_steps: Optional[int] = None,
     system_interval: float = 10.0,
     flush_interval: float = 0.5,
     capture_git: bool = True,
+    console: Optional[bool] = None,
+    packages: bool = True,
     quiet: Optional[bool] = None,
 ) -> Run:
     """Start recording a run and make it the current one.
@@ -717,13 +878,23 @@ def init(
     mode
         ``"disabled"`` turns every call into a no-op, for debugging.
         Defaults to ``$OUNCE_MODE``.
+    total_steps
+        How many steps the run means to take. With it, ``ounce ls`` and the
+        dashboard show progress and the time remaining.
     system_interval
         Seconds between samples of CPU, memory and GPU load; 0 turns
         sampling off.
     flush_interval
         The longest logged values wait in memory before reaching the disk.
     capture_git
-        Record the commit, branch and dirty state of the working directory.
+        Record the commit and branch of the working directory, and its
+        uncommitted changes as a patch, so that ``ounce reproduce`` can
+        bring the code back.
+    console
+        Keep a copy of what the program prints, to read later with
+        ``ounce logs``. Defaults to on; ``$OUNCE_CONSOLE=0`` turns it off.
+    packages
+        Record the installed packages and their versions.
     quiet
         Do not print the start and end lines. Defaults to ``$OUNCE_QUIET``.
     """
@@ -736,6 +907,12 @@ def init(
         raise ValueError(f"mode must be 'online' or 'disabled', got {mode!r}")
     if quiet is None:
         quiet = os.environ.get("OUNCE_QUIET", "") not in ("", "0", "false")
+    if console is None:
+        console = os.environ.get("OUNCE_CONSOLE", "1").lower() not in ("0", "false", "off", "no")
+    if total_steps is not None:
+        total_steps = int(total_steps)
+        if total_steps < 0:
+            raise ValueError("total_steps cannot be negative")
     values = _as_mapping(config, "config")
     if isinstance(tags, str):
         tags = [tags]
@@ -764,13 +941,29 @@ def init(
         capture_git=capture_git,
         system_interval=float(system_interval),
         flush_interval=float(flush_interval),
+        total_steps=total_steps,
     )
     run = Run(raw, values, quiet)
+    run._total_steps = total_steps
     _install_hooks()
     _live.add(run)
     _active = run
     if not quiet:
         _say(f"{run.name} ({run.id}) in {run.project} → {raw.store} · watch with: ounce ui")
+    if packages:
+        # In the background: reading the metadata of a few hundred packages
+        # is no reason to hold up the start of training.
+        def record() -> None:
+            try:
+                raw.record_packages(_installed_packages())
+            except Exception:
+                pass
+
+        run._packages = threading.Thread(target=record, name="ounce-packages", daemon=True)
+        run._packages.start()
+    if console:
+        # After the line above, which is ounce talking, not the program.
+        run._tees = _capture_console(raw)
     return run
 
 
@@ -826,6 +1019,11 @@ def log_artifact(
 def flush() -> None:
     """Wait until everything logged to the current run is on disk."""
     _current().flush()
+
+
+def should_stop() -> bool:
+    """Whether the current run was asked to stop. See :meth:`Run.should_stop`."""
+    return _active is not None and _active.should_stop()
 
 
 def finish(status: str = "finished", error: Optional[str] = None) -> None:

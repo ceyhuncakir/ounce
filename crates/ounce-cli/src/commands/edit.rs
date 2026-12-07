@@ -1,5 +1,5 @@
-//! Commands that change the store: tag, note, rename, rm, gc. Plus the two
-//! small ones that only print: path and completions.
+//! Commands that change the store: tag, note, rename, rm, gc and stop. Plus
+//! the two small ones that only print: path and completions.
 
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
@@ -9,7 +9,10 @@ use clap::CommandFactory;
 use ounce::{RunInfo, Status, update_meta};
 
 use crate::Ctx;
-use crate::cli::{Cli, CompletionsArgs, GcArgs, NoteArgs, PathArgs, RenameArgs, RmArgs, TagArgs};
+use crate::cli::{
+    Cli, CompletionsArgs, GcArgs, NoteArgs, PathArgs, RenameArgs, RmArgs, StopArgs, TagArgs,
+};
+use crate::commands::status_paint;
 use crate::fmt;
 
 pub fn tag(ctx: &mut Ctx<'_>, args: &TagArgs) -> Result<()> {
@@ -171,4 +174,87 @@ pub fn path(ctx: &mut Ctx<'_>, args: &PathArgs) -> Result<()> {
 pub fn completions(ctx: &mut Ctx<'_>, args: &CompletionsArgs) -> Result<()> {
     clap_complete::generate(args.shell, &mut Cli::command(), "ounce", &mut ctx.out);
     Ok(())
+}
+
+/// Ask runs to stop. Nothing is killed: a run ends when its program next
+/// asks `run.should_stop()` and acts on the answer.
+pub fn stop(ctx: &mut Ctx<'_>, args: &StopArgs) -> Result<()> {
+    let store = ctx.store()?;
+    let mut runs: Vec<RunInfo> = Vec::new();
+    for reference in &args.runs {
+        let run = store.resolve(reference)?;
+        let status = run.status_at(ctx.now);
+        if status != Status::Running {
+            bail!(
+                "{} ({}) is not running: it {}",
+                run.meta.name,
+                run.meta.id,
+                match status {
+                    Status::Crashed => "crashed".to_owned(),
+                    Status::Interrupted => "was interrupted".to_owned(),
+                    Status::Stopped => "was stopped".to_owned(),
+                    other => other.to_string(),
+                }
+            );
+        }
+        if !runs.iter().any(|r| r.meta.id == run.meta.id) {
+            runs.push(run);
+        }
+    }
+    let reason = args.reason.as_deref().unwrap_or("").trim();
+    for run in &runs {
+        run.request_stop(reason)?;
+        writeln!(ctx.out, "asked {} ({}) to stop", run.meta.name, run.meta.id)?;
+    }
+    if !args.wait {
+        writeln!(
+            ctx.out,
+            "{}",
+            ctx.style.dim(
+                "a run stops when its program next calls run.should_stop(); \
+                 --wait waits for that"
+            )
+        )?;
+        return Ok(());
+    }
+
+    ctx.out.flush()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(args.timeout);
+    let mut waiting: Vec<RunInfo> = runs;
+    loop {
+        let mut still = Vec::new();
+        for run in waiting {
+            let fresh = store.run(&run.meta.id)?;
+            match fresh.status() {
+                Status::Running => still.push(fresh),
+                status => {
+                    let step = fresh
+                        .last_step()
+                        .map(|s| format!(" at step {}", fmt::count(s)))
+                        .unwrap_or_default();
+                    writeln!(
+                        ctx.out,
+                        "{} {}{step}",
+                        fresh.meta.name,
+                        ctx.style.paint(status.as_str(), status_paint(status))
+                    )?;
+                    ctx.out.flush()?;
+                }
+            }
+        }
+        waiting = still;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let names: Vec<&str> = waiting.iter().map(|r| r.meta.name.as_str()).collect();
+            bail!(
+                "still running after {}: {} (a program that never calls run.should_stop() \
+                 does not stop)",
+                fmt::duration(args.timeout as f64),
+                names.join(", ")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }

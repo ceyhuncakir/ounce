@@ -54,13 +54,13 @@ mod util;
 
 pub use artifact::{ArtifactOptions, hash_file, restore, select};
 pub use error::{Error, Result};
-pub use meta::{FORMAT_VERSION, GitInfo, RunMeta, Status, flatten, update_meta};
+pub use meta::{FORMAT_VERSION, GitInfo, RunMeta, Status, StopRequest, flatten, update_meta};
 pub use record::{
-    ArtifactFile, ArtifactRecord, Chunk, EventRecord, Histogram, Level, Num, Scalars, Series, Tail,
-    TensorRecord, for_each_scalar_line, parse_jsonl, read_jsonl,
+    ArtifactFile, ArtifactRecord, Chunk, EventRecord, Histogram, Level, Num, OutputRecord, Scalars,
+    Series, Tail, TensorRecord, for_each_scalar_line, parse_jsonl, read_jsonl,
 };
 pub use run::{Init, Run, init};
-pub use store::{ENV_DIR, GcReport, RunInfo, STALE_AFTER_SECS, STORE_DIR, Store, pick};
-pub use summary::{MetricSummary, Summary};
+pub use store::{ENV_DIR, GcReport, Mirror, RunInfo, STALE_AFTER_SECS, STORE_DIR, Store, pick};
+pub use summary::{Mark, MetricSummary, Pace, Summary};
 pub use tensor::{DEFAULT_BINS, Dtype, TensorStats};
 pub use util::{hostname, now, pid_alive};

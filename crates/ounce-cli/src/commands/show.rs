@@ -1,7 +1,7 @@
 //! `ounce show`: everything about one run on one screen.
 
 use anyhow::Result;
-use ounce::{RunInfo, flatten};
+use ounce::{RunInfo, Status, flatten};
 use serde_json::{Value, json};
 
 use super::list::run_json;
@@ -74,6 +74,32 @@ pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
             None => "nothing logged yet".to_owned(),
         },
     ));
+    if let (Some(share), Some(total)) = (run.progress(), meta.total_steps) {
+        rows.push((
+            "progress".to_owned(),
+            format!("{} of {} steps", fmt::percent(share), fmt::count(total)),
+        ));
+    }
+    if let Some(rate) = run.rate_at(ctx.now) {
+        rows.push(("speed".to_owned(), fmt::rate(rate)));
+    }
+    if let Some(left) = run.eta_at(ctx.now) {
+        rows.push((
+            "left".to_owned(),
+            format!(
+                "{} (done around {})",
+                ctx.style.paint(&fmt::duration(left), Paint::GREEN),
+                fmt::clock(ctx.now + left)
+            ),
+        ));
+    }
+    if let (Status::Running, Some(request)) = (status, run.stop_request()) {
+        let mut text = format!("asked to stop {}", fmt::ago(ctx.now, request.t));
+        if !request.reason.is_empty() {
+            text.push_str(&format!(": {}", request.reason));
+        }
+        rows.push(("stop".to_owned(), ctx.style.paint(&text, Paint::YELLOW)));
+    }
     if !meta.host.is_empty() {
         rows.push((
             "host".to_owned(),
@@ -96,10 +122,12 @@ pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
             text.push_str(&format!(" on {}", git.branch));
         }
         if git.dirty {
-            text.push_str(&format!(
-                " {}",
-                ctx.style.paint("(uncommitted changes)", Paint::YELLOW)
-            ));
+            let what = if git.patch {
+                "(uncommitted changes, saved)"
+            } else {
+                "(uncommitted changes)"
+            };
+            text.push_str(&format!(" {}", ctx.style.paint(what, Paint::YELLOW)));
         }
         rows.push(("git".to_owned(), text));
     }
@@ -291,6 +319,32 @@ pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
             writeln!(ctx.out, "  {}", super::stream::event_line(ctx, event))?;
         }
     }
+
+    let output = run.output()?;
+    if !output.is_empty() {
+        let shown = 5.min(output.len());
+        heading(
+            ctx,
+            &if output.len() > shown {
+                format!(
+                    "output (last {shown} of {} lines; ounce logs for all)",
+                    fmt::count(output.len() as u64)
+                )
+            } else {
+                "output".to_owned()
+            },
+        )?;
+        for record in &output[output.len() - shown..] {
+            let line = super::stream::output_line(ctx, record, false);
+            // Indented like the rest, and never wider than the terminal.
+            let line = if ctx.style.color {
+                line
+            } else {
+                glyphs.truncate(&line, ctx.width.saturating_sub(2).max(20))
+            };
+            writeln!(ctx.out, "  {line}")?;
+        }
+    }
     Ok(())
 }
 
@@ -310,6 +364,11 @@ fn show_json(ctx: &mut Ctx<'_>, run: &RunInfo) -> Result<()> {
     object.insert("resumes".into(), json!(meta.resumes));
     object.insert("artifacts".into(), serde_json::to_value(run.artifacts()?)?);
     object.insert("events".into(), json!(run.events()?.len()));
+    object.insert("output_lines".into(), json!(run.output()?.len()));
+    object.insert(
+        "stop_requested".into(),
+        serde_json::to_value(run.stop_request())?,
+    );
     writeln!(ctx.out, "{}", serde_json::to_string_pretty(&value)?)?;
     Ok(())
 }

@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod edit;
 pub mod list;
 pub mod plot;
+pub mod reproduce;
 pub mod show;
 pub mod stream;
 pub mod weights;
@@ -65,7 +66,7 @@ pub(crate) fn status_paint(status: Status) -> Paint {
         Status::Running => Paint::GREEN,
         Status::Finished => Paint::PLAIN,
         Status::Failed | Status::Crashed => Paint::RED,
-        Status::Interrupted => Paint::YELLOW,
+        Status::Interrupted | Status::Stopped => Paint::YELLOW,
     }
 }
 

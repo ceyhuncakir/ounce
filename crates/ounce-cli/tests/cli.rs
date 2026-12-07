@@ -596,6 +596,8 @@ fn the_style_changes_the_drawing_and_nothing_else() {
         vec!["events", "alpha"],
         vec!["artifacts", "alpha"],
         vec!["history", "alpha"],
+        vec!["logs", "alpha", "-t"],
+        vec!["reproduce", "alpha"],
         vec!["plot", "alpha", "--smooth", "0.9", "--log", "-x", "time"],
     ] {
         let mut styled = vec!["--style", "ascii"];
@@ -659,6 +661,144 @@ fn the_style_changes_the_drawing_and_nothing_else() {
     fixture
         .run(&["plot", "--style", "crayon"])
         .fails_with("invalid value 'crayon'");
+}
+
+#[test]
+fn logs_progress_stop_and_reproduce() {
+    let fixture = Fixture::new("control");
+    let run = ounce::init("text")
+        .store(fixture.store_dir())
+        .name("worker")
+        .capture_git(false)
+        .system_interval(None)
+        .flush_interval(Duration::from_millis(5))
+        .total_steps(1000)
+        .command(vec![
+            "python".into(),
+            "train.py".into(),
+            "--note".into(),
+            "it's fine".into(),
+        ])
+        .start()
+        .unwrap();
+    for _ in 0..100 {
+        run.log([("loss", 0.5)]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    run.write_output(false, "epoch 1 done\n");
+    run.write_output(true, "\x1b[31mwarning: slow\x1b[0m\n");
+    run.record_packages("numpy==2.5.5\ntorch==2.15.0\n");
+    run.flush().unwrap();
+
+    // What it printed.
+    assert_eq!(fixture.run(&["logs"]).ok(), "epoch 1 done\nwarning: slow\n");
+    assert_eq!(fixture.run(&["logs", "--stderr"]).ok(), "warning: slow\n");
+    assert_eq!(
+        fixture.run(&["logs", "-n", "1", "--stdout"]).ok(),
+        "epoch 1 done\n"
+    );
+    let coloured = fixture.run(&["--color", "always", "logs"]).ok();
+    assert!(
+        coloured.contains("\x1b[31mwarning: slow\x1b[0m"),
+        "{coloured:?}"
+    );
+    let timed = fixture.run(&["logs", "-t"]).ok();
+    assert!(
+        timed
+            .lines()
+            .all(|l| l.as_bytes()[2] == b':' && l.as_bytes()[8] == b' '),
+        "{timed}"
+    );
+    let json: Vec<Value> = fixture
+        .run(&["logs", "--json"])
+        .ok()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(json.len(), 2);
+    assert_eq!(json[1]["err"], true);
+
+    // How far along it is.
+    let table = fixture.run(&["ls"]).ok();
+    let header = table.lines().next().unwrap();
+    assert!(
+        header.contains("DONE") && header.contains("LEFT"),
+        "{table}"
+    );
+    assert!(table.lines().nth(1).unwrap().contains(" 10% "), "{table}");
+    let show = fixture.run(&["show"]).ok();
+    assert!(show.contains("progress  10% of 1,000 steps"), "{show}");
+    assert!(show.contains("speed") && show.contains("left"), "{show}");
+    assert!(
+        show.contains("output\n  epoch 1 done\n  warning: slow"),
+        "{show}"
+    );
+    let listed: Value = serde_json::from_str(&fixture.run(&["ls", "--json"]).ok()).unwrap();
+    assert_eq!(listed[0]["total_steps"], 1000);
+    assert_eq!(listed[0]["progress"], 0.1);
+    assert!(listed[0]["eta"].as_f64().unwrap() > 0.0);
+    assert!(listed[0]["steps_per_second"].as_f64().unwrap() > 0.0);
+
+    // How to get it back. There is no repository here, and it says so.
+    let script = fixture.run(&["reproduce", "worker"]).ok();
+    assert!(
+        script.contains("pip install -r") && script.contains("2 packages"),
+        "{script}"
+    );
+    assert!(
+        script.contains("\npython train.py --note 'it'\\''s fine'\n"),
+        "{script}"
+    );
+    assert!(
+        script.contains("# Not recorded, so not brought back:\n#   the code:"),
+        "{script}"
+    );
+    assert_eq!(
+        fixture.run(&["reproduce", "--packages"]).ok(),
+        "numpy==2.5.5\ntorch==2.15.0\n"
+    );
+    fixture
+        .run(&["reproduce", "--diff"])
+        .fails_with("no uncommitted changes were saved for worker");
+
+    // Asking it to stop.
+    assert!(!run.should_stop());
+    let asked = fixture.run(&["stop", "worker", "-m", "good enough"]).ok();
+    assert!(asked.starts_with("asked worker ("), "{asked}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !run.should_stop() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(run.stop_reason().as_deref(), Some("good enough"));
+    assert!(fixture.run(&["show"]).ok().contains("asked to stop"));
+    // Waiting for it: the run ends while the command watches.
+    let waiter = {
+        let mut command = fixture.command(&["stop", "worker", "--wait", "--timeout", "20"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    run.finish().unwrap();
+    let waited = waiter.wait_with_output().unwrap();
+    assert!(waited.status.success());
+    let text = String::from_utf8_lossy(&waited.stdout);
+    assert!(text.contains("worker stopped at step 99"), "{text}");
+    assert!(
+        fixture
+            .run(&["ls", "-s", "stopped"])
+            .ok()
+            .contains("worker")
+    );
+    fixture.run(&["stop", "worker"]).fails_with("worker (");
+    fixture
+        .run(&["stop", "nobody"])
+        .fails_with("no run matches");
+    // Ended runs have no time left.
+    assert!(!fixture.run(&["ls"]).ok().contains("LEFT"));
 }
 
 #[test]

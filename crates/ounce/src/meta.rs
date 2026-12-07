@@ -28,6 +28,8 @@ pub enum Status {
     Failed,
     /// Stopped by the user (Ctrl-C).
     Interrupted,
+    /// Ended early, and in good order, because `ounce stop` asked it to.
+    Stopped,
     /// The process vanished without saying goodbye. Never stored: it is what
     /// a reader concludes when a "running" run has no live process behind it.
     Crashed,
@@ -40,6 +42,7 @@ impl Status {
             Status::Finished => "finished",
             Status::Failed => "failed",
             Status::Interrupted => "interrupted",
+            Status::Stopped => "stopped",
             Status::Crashed => "crashed",
         }
     }
@@ -63,9 +66,10 @@ impl FromStr for Status {
             "finished" | "done" => Ok(Status::Finished),
             "failed" => Ok(Status::Failed),
             "interrupted" | "killed" => Ok(Status::Interrupted),
+            "stopped" => Ok(Status::Stopped),
             "crashed" => Ok(Status::Crashed),
             other => Err(format!(
-                "unknown status '{other}' (expected running, finished, failed, interrupted or crashed)"
+                "unknown status '{other}' (expected running, finished, failed, interrupted, stopped or crashed)"
             )),
         }
     }
@@ -80,6 +84,30 @@ pub struct GitInfo {
     /// Tracked files had uncommitted changes.
     #[serde(default)]
     pub dirty: bool,
+    /// The top directory of the working tree.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root: String,
+    /// Where the repository is cloned from, without any credentials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote: String,
+    /// The uncommitted changes were saved next to the run, as `code.diff`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub patch: bool,
+    /// Why they were not, when they were not.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub patch_note: String,
+    /// Files git was not tracking. Their contents are not recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked: Vec<String>,
+}
+
+/// What `ounce stop` leaves for a run to find.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct StopRequest {
+    /// When it was asked (Unix seconds).
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 /// Contents of `meta.json`.
@@ -131,6 +159,9 @@ pub struct RunMeta {
     /// How many times the run was resumed.
     #[serde(default)]
     pub resumes: u32,
+    /// The step the run is meant to reach, for progress and time remaining.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u64>,
 }
 
 impl RunMeta {
@@ -207,6 +238,7 @@ mod tests {
             Status::Finished,
             Status::Failed,
             Status::Interrupted,
+            Status::Stopped,
             Status::Crashed,
         ] {
             assert_eq!(s.as_str().parse::<Status>().unwrap(), s);

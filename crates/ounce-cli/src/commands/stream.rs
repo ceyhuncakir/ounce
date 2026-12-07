@@ -1,15 +1,17 @@
-//! `ounce history` and `ounce events`: the raw record of a run, optionally
-//! followed live.
+//! `ounce history`, `ounce events` and `ounce logs`: the raw record of a
+//! run, optionally followed live.
 
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use ounce::{EventRecord, Level, Num, RunInfo, Status, Tail, for_each_scalar_line, parse_jsonl};
+use ounce::{
+    EventRecord, Level, Num, OutputRecord, RunInfo, Status, Tail, for_each_scalar_line, parse_jsonl,
+};
 use serde_json::json;
 
 use crate::Ctx;
-use crate::cli::{EventsArgs, HistoryArgs};
+use crate::cli::{EventsArgs, HistoryArgs, LogsArgs};
 use crate::fmt;
 use crate::series;
 use crate::style::Paint;
@@ -321,6 +323,78 @@ pub fn events(ctx: &mut Ctx<'_>, args: &EventsArgs) -> Result<()> {
             let running = still_running(&run);
             let new = wanted(parse_jsonl(&tail.read()?.bytes));
             write_events(ctx, &new, args.json)?;
+            if !running {
+                break;
+            }
+            thread::sleep(POLL);
+        }
+    }
+    Ok(())
+}
+
+/// One printed line as it should appear now.
+pub(crate) fn output_line(ctx: &Ctx<'_>, record: &OutputRecord, with_time: bool) -> String {
+    // The program's own colours are kept where colour is wanted. Each line
+    // is closed off, so that an unfinished escape cannot bleed into the next.
+    let text = if ctx.style.color {
+        if record.text.contains('\x1b') {
+            format!("{}\x1b[0m", record.text)
+        } else {
+            record.text.clone()
+        }
+    } else {
+        fmt::strip_escapes(&record.text)
+    };
+    if with_time {
+        format!("{}  {text}", ctx.style.dim(&fmt::clock(record.t)))
+    } else {
+        text
+    }
+}
+
+fn write_output(ctx: &mut Ctx<'_>, records: &[OutputRecord], args: &LogsArgs) -> Result<()> {
+    for record in records {
+        if args.json {
+            writeln!(ctx.out, "{}", serde_json::to_string(record)?)?;
+        } else {
+            let line = output_line(ctx, record, args.time);
+            writeln!(ctx.out, "{line}")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn logs(ctx: &mut Ctx<'_>, args: &LogsArgs) -> Result<()> {
+    let run = ctx.run_or_latest(args.run.as_deref())?;
+    let mut tail = Tail::new(run.output_path());
+    let wanted = |records: Vec<OutputRecord>| -> Vec<OutputRecord> {
+        records
+            .into_iter()
+            .filter(|r| (!args.stderr || r.err) && (!args.stdout || !r.err))
+            .collect()
+    };
+
+    let mut records = wanted(parse_jsonl(&tail.read()?.bytes));
+    if !args.all && records.len() > args.lines {
+        records.drain(..records.len() - args.lines);
+    }
+    if records.is_empty() && !args.follow {
+        let message = if run.output_path().exists() {
+            "nothing printed"
+        } else {
+            "no output recorded for this run"
+        };
+        writeln!(ctx.out, "{}", ctx.style.dim(message))?;
+        return Ok(());
+    }
+    write_output(ctx, &records, args)?;
+
+    if args.follow {
+        loop {
+            ctx.out.flush()?;
+            let running = still_running(&run);
+            let new = wanted(parse_jsonl(&tail.read()?.bytes));
+            write_output(ctx, &new, args)?;
             if !running {
                 break;
             }

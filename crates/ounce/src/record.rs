@@ -141,6 +141,75 @@ pub struct EventRecord {
     pub data: Value,
 }
 
+/// One line the program printed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OutputRecord {
+    /// Unix time in seconds at which the line was completed.
+    pub t: f64,
+    /// Written to standard error rather than standard output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub err: bool,
+    /// The line, without its newline.
+    pub text: String,
+}
+
+/// Puts printed text back together into lines.
+///
+/// Programs print in pieces, and progress bars redraw one line over and over
+/// with carriage returns. A line is handed on when its newline arrives, and
+/// holds what was on screen at that moment: of a progress bar, only its final
+/// state.
+#[derive(Debug, Default)]
+pub(crate) struct LineBuffer {
+    /// Text since the last newline or carriage return.
+    current: String,
+    /// What a carriage return left on screen, in case nothing overwrites it.
+    shadow: String,
+}
+
+impl LineBuffer {
+    /// A line longer than this is broken, so that a program that never
+    /// prints a newline cannot grow the buffer without bound.
+    const MAX_LINE: usize = 16 * 1024;
+
+    pub(crate) fn push(&mut self, text: &str, mut emit: impl FnMut(String)) {
+        for piece in text.split_inclusive(['\n', '\r']) {
+            let (body, end) = match piece.as_bytes().last() {
+                Some(b'\n') => (&piece[..piece.len() - 1], Some('\n')),
+                Some(b'\r') => (&piece[..piece.len() - 1], Some('\r')),
+                _ => (piece, None),
+            };
+            self.current.push_str(body);
+            match end {
+                Some('\n') => emit(self.take()),
+                // A return: what is on the line stays on screen until
+                // something is written over it.
+                Some(_) if !self.current.is_empty() => {
+                    self.shadow = std::mem::take(&mut self.current);
+                }
+                _ => {}
+            }
+            if self.current.len() > Self::MAX_LINE {
+                emit(self.take());
+            }
+        }
+    }
+
+    /// Whatever is waiting for a newline that never came.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        (!self.current.is_empty() || !self.shadow.is_empty()).then(|| self.take())
+    }
+
+    fn take(&mut self) -> String {
+        let shadow = std::mem::take(&mut self.shadow);
+        if self.current.is_empty() {
+            shadow
+        } else {
+            std::mem::take(&mut self.current)
+        }
+    }
+}
+
 /// A fixed-width histogram over `[lo, hi]`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Histogram {
@@ -542,6 +611,95 @@ pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn lines(pieces: &[&str]) -> (Vec<String>, Option<String>) {
+        let mut buffer = LineBuffer::default();
+        let mut out = Vec::new();
+        for piece in pieces {
+            buffer.push(piece, |line| out.push(line));
+        }
+        (out, buffer.finish())
+    }
+
+    #[test]
+    fn printed_pieces_become_lines() {
+        assert_eq!(
+            lines(&["epoch 1", " done\nepoch", " 2 done\n"]),
+            (
+                vec!["epoch 1 done".to_owned(), "epoch 2 done".to_owned()],
+                None
+            )
+        );
+        // A blank line is a line; text without a newline waits.
+        assert_eq!(
+            lines(&["a\n\nb"]),
+            (vec!["a".to_owned(), String::new()], Some("b".to_owned()))
+        );
+        // Windows line ends.
+        assert_eq!(
+            lines(&["one\r\ntwo\r\n"]),
+            (vec!["one".to_owned(), "two".to_owned()], None)
+        );
+        assert_eq!(lines(&[]), (Vec::new(), None));
+    }
+
+    #[test]
+    fn a_progress_bar_leaves_only_its_last_state() {
+        // Redrawn in place, as tqdm does it: return, then the new text.
+        let (out, rest) = lines(&[
+            "\r 10%|#   |",
+            "\r 50%|##  |",
+            "\r100%|####|",
+            "\n",
+            "done\n",
+        ]);
+        assert_eq!(out, ["100%|####|", "done"]);
+        assert_eq!(rest, None);
+        // Or the other way round: the text, then a return.
+        let (out, rest) = lines(&["10%\r", "50%\r", "100%\r", "\n"]);
+        assert_eq!(out, ["100%"]);
+        assert_eq!(rest, None);
+        // A bar that never finished is kept at the end of the run.
+        let (out, rest) = lines(&["\r 10%", "\r 20%"]);
+        assert!(out.is_empty());
+        assert_eq!(rest.as_deref(), Some(" 20%"));
+        // Ten hours of redrawing must not pile up.
+        let mut buffer = LineBuffer::default();
+        for i in 0..100_000 {
+            buffer.push(&format!("\r{i} of 100000 [{}]", "#".repeat(60)), |_| {
+                panic!("no line is complete yet")
+            });
+        }
+        assert!(buffer.current.len() + buffer.shadow.len() < 300);
+    }
+
+    #[test]
+    fn endless_lines_are_broken() {
+        let mut buffer = LineBuffer::default();
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            buffer.push(&"x".repeat(1000), |line| out.push(line));
+        }
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|l| l.len() > LineBuffer::MAX_LINE));
+        assert!(out.iter().all(|l| l.len() <= LineBuffer::MAX_LINE + 1000));
+    }
+
+    #[test]
+    fn output_records_are_compact() {
+        let out = OutputRecord {
+            t: 1.5,
+            err: false,
+            text: "loss 0.3".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&out).unwrap(),
+            r#"{"t":1.5,"text":"loss 0.3"}"#
+        );
+        let err: OutputRecord =
+            serde_json::from_str(r#"{"t":2,"err":true,"text":"oops"}"#).unwrap();
+        assert!(err.err);
+    }
 
     fn line(step: u64, t: f64, values: &[(&str, f64)]) -> Vec<u8> {
         let owned: Vec<(String, f64)> = values.iter().map(|(k, v)| (k.to_string(), *v)).collect();

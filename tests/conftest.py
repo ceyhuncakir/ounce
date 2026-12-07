@@ -20,7 +20,7 @@ import ounce
 @pytest.fixture(autouse=True)
 def _no_leftover_run(monkeypatch):
     """Every test starts and ends without a current run or stray settings."""
-    for name in ("OUNCE_DIR", "OUNCE_MODE", "OUNCE_PROJECT", "OUNCE_QUIET"):
+    for name in ("OUNCE_DIR", "OUNCE_MODE", "OUNCE_PROJECT", "OUNCE_QUIET", "OUNCE_CONSOLE", "OUNCE_STYLE", "OUNCE_REMOTE"):
         monkeypatch.delenv(name, raising=False)
     ounce.finish()
     yield
@@ -41,6 +41,9 @@ def start(store: Path):
         kwargs.setdefault("quiet", True)
         kwargs.setdefault("system_interval", 0)
         kwargs.setdefault("capture_git", False)
+        # Listing every installed package takes a moment; the tests that are
+        # about it ask for it.
+        kwargs.setdefault("packages", False)
         return ounce.init(project, **kwargs)
 
     return _start

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ounce::{
-    ArtifactOptions, Error, Init, Level, RunInfo, Status, Store, Summary, TensorStats, pick,
-    update_meta,
+    ArtifactOptions, Error, Init, Level, Mirror, Pace, RunInfo, Status, Store, Summary,
+    TensorStats, pick, update_meta,
 };
 use serde_json::json;
 
@@ -896,4 +896,525 @@ fn a_forked_child_holds_an_inert_copy() {
     assert_eq!(info.status(), Status::Finished);
     assert_eq!(info.scalars().unwrap().series["x"].values, [1.0, 2.0]);
     assert!(info.events().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Printed output
+// ---------------------------------------------------------------------------
+
+#[test]
+fn printed_output_is_kept_line_by_line() {
+    let scratch = Scratch::new("output");
+    let run = scratch.init("p").start().unwrap();
+    // In the pieces a program prints them in.
+    run.write_output(false, "epoch 1");
+    run.write_output(false, " of 3\nepoch 2 of 3\n");
+    run.write_output(true, "Traceback (most recent call last):\n");
+    run.write_output(false, "");
+    // A progress bar redraws one line; only its last state is a line.
+    for percent in [10, 50, 100] {
+        run.write_output(true, format!("\r{percent}%|####|"));
+    }
+    run.write_output(true, "\n");
+    // No newline at the end of the program.
+    run.write_output(false, "bye");
+    run.flush().unwrap();
+
+    let info = only_run(&Store::at(scratch.store()));
+    let so_far: Vec<(bool, String)> = info
+        .output()
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.err, o.text))
+        .collect();
+    assert_eq!(
+        so_far,
+        [
+            (false, "epoch 1 of 3".to_owned()),
+            (false, "epoch 2 of 3".to_owned()),
+            (true, "Traceback (most recent call last):".to_owned()),
+            (true, "100%|####|".to_owned()),
+        ],
+        "the unfinished line waits"
+    );
+    run.finish().unwrap();
+    let output = info.output().unwrap();
+    assert_eq!(output.len(), 5);
+    assert_eq!((output[4].err, output[4].text.as_str()), (false, "bye"));
+    assert!(output.windows(2).all(|w| w[0].t <= w[1].t));
+    assert!(output[0].t > 1.6e9);
+
+    // A resumed run carries on in the same file.
+    let again = scratch.init("p").resume(info.id()).start().unwrap();
+    again.write_output(false, "back again\n");
+    again.finish().unwrap();
+    let output = info.output().unwrap();
+    assert_eq!(output.len(), 6);
+    assert_eq!(output[5].text, "back again");
+
+    // A progress bar on one stream, lines on the other: each line comes
+    // after the state the bar was in when it was printed, as on screen.
+    let mixed = scratch.init("p").name("mixed").start().unwrap();
+    mixed.write_output(true, "\r 1/3");
+    mixed.write_output(false, "epoch 0 done\n");
+    mixed.write_output(true, "\r 2/3");
+    mixed.write_output(true, "\r 3/3");
+    mixed.write_output(false, "epoch 1 done\n");
+    mixed.finish().unwrap();
+    let store = Store::at(scratch.store());
+    let seen: Vec<(bool, String)> = store
+        .resolve("mixed")
+        .unwrap()
+        .output()
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.err, o.text))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (true, " 1/3".to_owned()),
+            (false, "epoch 0 done".to_owned()),
+            (true, " 3/3".to_owned()),
+            (false, "epoch 1 done".to_owned()),
+        ]
+    );
+
+    // A run that printed nothing has no output, and that is not an error.
+    let quiet = scratch.init("p").start().unwrap();
+    quiet.finish().unwrap();
+    let store = Store::at(scratch.store());
+    assert!(store.run(quiet.id()).unwrap().output().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Stopping
+// ---------------------------------------------------------------------------
+
+/// Wait for something that happens on the writer's clock.
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not happen"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_run_asked_to_stop_ends_as_stopped() {
+    let scratch = Scratch::new("stop");
+    let store = Store::at(scratch.store());
+    let run = scratch.init("p").name("long").start().unwrap();
+    run.log([("loss", 1.0)]);
+    assert!(!run.should_stop());
+    assert_eq!(run.stop_reason(), None);
+    let info = store.resolve("long").unwrap();
+    assert!(info.stop_request().is_none());
+
+    // From anywhere: another process, another terminal.
+    info.request_stop("the loss went flat").unwrap();
+    let request = info.stop_request().unwrap();
+    assert_eq!(request.reason, "the loss went flat");
+    assert!(request.t > 1.6e9);
+
+    eventually("noticing the request", || run.should_stop());
+    assert_eq!(run.stop_reason().as_deref(), Some("the loss went flat"));
+    // Clones share it.
+    assert!(run.clone().should_stop());
+    run.log([("loss", 0.5)]);
+    run.finish().unwrap();
+
+    let info = store.resolve("long").unwrap();
+    assert_eq!(info.status(), Status::Stopped);
+    assert_eq!(info.meta.status.as_str(), "stopped");
+    assert_eq!(info.last_step(), Some(1));
+    let events = info.events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].level, Level::Warn);
+    assert_eq!(events[0].msg, "stop requested");
+    assert_eq!(events[0].data, json!({"reason": "the loss went flat"}));
+    assert_eq!(events[0].s, Some(0));
+
+    // Resuming is a fresh start: the old request is not obeyed again.
+    let again = scratch.init("p").resume("long").start().unwrap();
+    assert!(store.resolve("long").unwrap().stop_request().is_none());
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(!again.should_stop());
+    again.finish().unwrap();
+    assert_eq!(store.resolve("long").unwrap().status(), Status::Finished);
+}
+
+#[test]
+fn only_a_program_that_heeded_the_request_counts_as_stopped() {
+    let scratch = Scratch::new("stop-unheeded");
+    let store = Store::at(scratch.store());
+
+    // Never asks: it ran to its end, whatever anyone wanted.
+    let deaf = scratch.init("p").name("deaf").start().unwrap();
+    store.resolve("deaf").unwrap().request_stop("").unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    deaf.finish().unwrap();
+    let info = store.resolve("deaf").unwrap();
+    assert_eq!(info.status(), Status::Finished);
+    // It was still told, and the telling is on record, without a reason.
+    let events = info.events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].data.is_null());
+
+    // Asked, was told yes, then failed anyway: failed.
+    let unlucky = scratch.init("p").name("unlucky").start().unwrap();
+    store.resolve("unlucky").unwrap().request_stop("").unwrap();
+    eventually("noticing the request", || unlucky.should_stop());
+    assert_eq!(unlucky.stop_reason().as_deref(), Some(""));
+    unlucky.fail("checkpoint could not be written").unwrap();
+    assert_eq!(store.resolve("unlucky").unwrap().status(), Status::Failed);
+
+    // Dropped after being told: stopped, like an explicit finish.
+    let dropped = scratch.init("p").name("dropped").start().unwrap();
+    store.resolve("dropped").unwrap().request_stop("").unwrap();
+    eventually("noticing the request", || dropped.should_stop());
+    drop(dropped);
+    assert_eq!(store.resolve("dropped").unwrap().status(), Status::Stopped);
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+#[test]
+fn progress_and_time_left_follow_from_the_total() {
+    let scratch = Scratch::new("progress");
+    let store = Store::at(scratch.store());
+    let run = scratch
+        .init("p")
+        .name("timed")
+        .total_steps(400)
+        .flush_interval(Duration::from_millis(5))
+        .start()
+        .unwrap();
+    let info = store.resolve("timed").unwrap();
+    assert_eq!(info.meta.total_steps, Some(400));
+    assert_eq!(info.progress(), Some(0.0));
+    assert_eq!(info.eta_at(ounce::now()), None, "no speed yet");
+
+    // A hundred steps at about a hundred a second.
+    for _ in 0..100 {
+        run.log([("loss", 1.0)]);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.flush().unwrap();
+    let info = store.resolve("timed").unwrap();
+    let now = ounce::now();
+    assert_eq!(info.progress(), Some(0.25));
+    let rate = info.rate_at(now).unwrap();
+    assert!((40.0..=110.0).contains(&rate), "{rate} steps/s");
+    let eta = info.eta_at(now).unwrap();
+    assert!(
+        (300.0 / rate - 1.0..=300.0 / rate).contains(&eta),
+        "{eta} s left at {rate} steps/s"
+    );
+    // Time that passes without a step counts against the estimate.
+    assert!(info.eta_at(now + 1.0).unwrap() < eta);
+    assert_eq!(info.eta_at(now + 20.0), Some(0.0));
+
+    // The total can be corrected while running.
+    run.set_total_steps(200);
+    run.flush().unwrap();
+    assert_eq!(store.resolve("timed").unwrap().progress(), Some(0.5));
+    run.finish().unwrap();
+
+    // Once it has ended there is no time left to estimate, but its speed
+    // over the whole stretch is still known.
+    let info = store.resolve("timed").unwrap();
+    assert_eq!(info.eta_at(ounce::now()), None);
+    let overall = info.rate_at(ounce::now()).unwrap();
+    assert!((40.0..=110.0).contains(&overall), "{overall} steps/s");
+    // Logging past the total does not make it more than done.
+    let over = scratch
+        .init("p")
+        .name("over")
+        .total_steps(2)
+        .start()
+        .unwrap();
+    for _ in 0..5 {
+        over.log([("x", 1.0)]);
+    }
+    over.finish().unwrap();
+    assert_eq!(store.resolve("over").unwrap().progress(), Some(1.0));
+    // Without a total there is no progress to speak of.
+    let open = scratch.init("p").name("open").start().unwrap();
+    open.log([("x", 1.0)]);
+    open.flush().unwrap();
+    let info = store.resolve("open").unwrap();
+    assert_eq!((info.progress(), info.eta_at(ounce::now())), (None, None));
+    open.finish().unwrap();
+}
+
+#[test]
+fn time_left_is_steps_left_over_recent_speed() {
+    let scratch = Scratch::new("eta");
+    let store = Store::at(scratch.store());
+    let run = scratch.init("p").total_steps(10_000).start().unwrap();
+    run.log([("x", 1.0)]);
+    run.flush().unwrap();
+    let mut info = only_run(&store);
+    assert_eq!(info.status(), Status::Running);
+    // As if it had done 4,000 steps: slowly at first, 20 a second lately.
+    let now = ounce::now();
+    info.summary.step = Some(3_999);
+    info.summary.pace = serde_json::from_value::<Pace>(json!({
+        "first": [now - 1000.0, 0],
+        "older": [now - 50.0, 2_999],
+        "newer": [now - 20.0, 3_599],
+        "last": [now, 3_999],
+    }))
+    .unwrap();
+    assert_eq!(info.progress(), Some(0.4));
+    assert!((info.rate_at(now).unwrap() - 20.0).abs() < 1e-6);
+    assert!((info.eta_at(now).unwrap() - 300.0).abs() < 1e-6);
+    assert!((info.eta_at(now + 10.0).unwrap() - 290.0).abs() < 1e-6);
+    run.finish().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Reproducing a run
+// ---------------------------------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn uncommitted_changes_are_saved_so_the_code_can_be_restored() {
+    let scratch = Scratch::new("patch");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("train.py"), "lr = 0.1\nepochs = 3\n").unwrap();
+    fs::write(repo.join("src/model.py"), "layers = 2\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://someone:s3cret@example.com/team/project.git",
+        ],
+    );
+    let commit = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let start = |name: &str| {
+        let run = ounce::init("p")
+            .store(scratch.store())
+            .system_interval(None)
+            .name(name)
+            // Started from a subdirectory, as scripts often are.
+            .working_dir(repo.join("src"))
+            .start()
+            .unwrap();
+        run.finish().unwrap();
+        Store::at(scratch.store()).resolve(name).unwrap()
+    };
+
+    // A clean tree: the commit says it all.
+    let clean = start("clean");
+    let state = clean.meta.git.clone().unwrap();
+    assert_eq!(state.commit, commit);
+    assert_eq!(state.branch, "main");
+    assert!(!state.dirty && !state.patch && state.untracked.is_empty());
+    assert_eq!(
+        fs::canonicalize(&state.root).unwrap(),
+        fs::canonicalize(&repo).unwrap()
+    );
+    assert_eq!(state.remote, "https://example.com/team/project.git");
+    assert!(!clean.diff_path().exists());
+    assert!(
+        !fs::read_to_string(clean.dir.join("meta.json"))
+            .unwrap()
+            .contains("s3cret")
+    );
+
+    // Edited, with a new file git does not know about.
+    fs::write(repo.join("train.py"), "lr = 0.01\nepochs = 3\n").unwrap();
+    fs::write(repo.join("src/model.py"), "layers = 4\n").unwrap();
+    fs::write(repo.join("src/notes.txt"), "try wider layers\n").unwrap();
+    let dirty = start("dirty");
+    let state = dirty.meta.git.clone().unwrap();
+    assert!(state.dirty && state.patch, "{state:?}");
+    assert_eq!(state.untracked, ["src/notes.txt"]);
+    let patch = fs::read_to_string(dirty.diff_path()).unwrap();
+    assert!(
+        patch.contains("-lr = 0.1") && patch.contains("+lr = 0.01"),
+        "{patch}"
+    );
+    assert!(patch.contains("+layers = 4"));
+    assert!(
+        !patch.contains("wider layers"),
+        "untracked files are not in it"
+    );
+
+    // The patch turns a fresh checkout of the commit into what was run.
+    let checkout = scratch.0.join("checkout");
+    git(
+        &scratch.0,
+        &[
+            "clone",
+            "-q",
+            repo.to_str().unwrap(),
+            checkout.to_str().unwrap(),
+        ],
+    );
+    git(&checkout, &["checkout", "-q", &commit]);
+    git(&checkout, &["apply", dirty.diff_path().to_str().unwrap()]);
+    assert_eq!(
+        fs::read_to_string(checkout.join("train.py")).unwrap(),
+        "lr = 0.01\nepochs = 3\n"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("src/model.py")).unwrap(),
+        "layers = 4\n"
+    );
+
+    // Resumed after the changes were committed: the old patch must not stay.
+    git(&repo, &["commit", "-q", "-am", "second"]);
+    let run = ounce::init("p")
+        .store(scratch.store())
+        .system_interval(None)
+        .working_dir(&repo)
+        .resume("dirty")
+        .start()
+        .unwrap();
+    run.finish().unwrap();
+    let resumed = Store::at(scratch.store()).resolve("dirty").unwrap();
+    let state = resumed.meta.git.clone().unwrap();
+    assert!(!state.dirty && !state.patch);
+    assert_ne!(state.commit, commit);
+    assert!(!resumed.diff_path().exists());
+
+    // Outside any repository there is nothing to record, and nothing breaks.
+    // (The scratch directory will not do: it sits inside this project.)
+    let nowhere = std::env::temp_dir().join(format!("ounce-plain-{:x}", nanos()));
+    fs::create_dir_all(&nowhere).unwrap();
+    let run = ounce::init("p")
+        .store(scratch.store())
+        .system_interval(None)
+        .name("plain")
+        .working_dir(&nowhere)
+        .start()
+        .unwrap();
+    run.finish().unwrap();
+    let plain = Store::at(scratch.store()).resolve("plain").unwrap();
+    assert!(plain.meta.git.is_none());
+    assert_eq!(
+        fs::canonicalize(&plain.meta.cwd).unwrap(),
+        fs::canonicalize(&nowhere).unwrap()
+    );
+    fs::remove_dir_all(&nowhere).unwrap();
+}
+
+#[test]
+fn the_package_list_is_kept_next_to_the_run() {
+    let scratch = Scratch::new("packages");
+    let run = scratch.init("p").start().unwrap();
+    run.record_packages("numpy==2.5.5\ntorch==2.15.0\n");
+    // The latest list wins, whole.
+    run.record_packages("numpy==2.5.5\n");
+    run.finish().unwrap();
+    let info = only_run(&Store::at(scratch.store()));
+    assert_eq!(
+        fs::read_to_string(info.packages_path()).unwrap(),
+        "numpy==2.5.5\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Copies of a store
+// ---------------------------------------------------------------------------
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_copy_of_a_store_is_judged_as_of_its_last_sync() {
+    let scratch = Scratch::new("mirror");
+    let store = Store::at(scratch.store());
+    assert_eq!(store.mirror(), None);
+    let run = scratch.init("p").name("far-away").start().unwrap();
+    run.log([("loss", 1.0)]);
+    run.flush().unwrap();
+    let done = scratch.init("p").name("done").start().unwrap();
+    done.finish().unwrap();
+
+    let copy = Store::at(scratch.0.join("copy"));
+    copy_dir(store.root(), copy.root());
+    let synced = ounce::now();
+    let mirror = Mirror {
+        source: "gpu-box:work/project".into(),
+        synced,
+    };
+    copy.set_mirror(&mirror).unwrap();
+    assert_eq!(copy.mirror(), Some(mirror));
+
+    let original = store.resolve("far-away").unwrap();
+    let copied = copy.resolve("far-away").unwrap();
+    assert_eq!((original.as_of, copied.as_of), (None, Some(synced)));
+    assert_eq!(copy.run(copied.id()).unwrap().as_of, Some(synced));
+
+    // An hour on, with no news: the original's silence means it died. The
+    // copy cannot tell, and says what it last knew.
+    let later = synced + 3600.0;
+    run.detach();
+    assert_eq!(original.status_at(later), Status::Crashed);
+    assert_eq!(copied.status_at(later), Status::Running);
+    assert!((copied.runtime_at(later) - copied.runtime_at(synced)).abs() < 1e-9);
+    assert!(copied.runtime_at(later) < 60.0);
+    // Finished is finished, wherever it is read.
+    assert_eq!(
+        copy.resolve("done").unwrap().status_at(later),
+        Status::Finished
+    );
+
+    // A run that was already silent when the copy was made is dead in the
+    // copy too.
+    copy.set_mirror(&Mirror {
+        source: "gpu-box:work/project".into(),
+        synced: synced + 120.0,
+    })
+    .unwrap();
+    assert_eq!(
+        copy.resolve("far-away").unwrap().status_at(later),
+        Status::Crashed
+    );
 }

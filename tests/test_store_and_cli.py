@@ -70,12 +70,17 @@ def test_git_state_is_recorded(tmp_path):
     print(run.dir)
     """
     clean = Path(run_script(script, tmp_path).stdout.strip())
-    assert read_meta(clean)["git"] == {"commit": commit, "branch": "trunk", "dirty": False}
+    assert read_meta(clean)["git"] == {
+        "commit": commit, "branch": "trunk", "dirty": False, "root": str(tmp_path.resolve()),
+    }
     assert git("status", "--porcelain") == "", "the store ignores itself"
 
     (tmp_path / "train.py").write_text("print('v2')\n")
     dirty = Path(run_script(script, tmp_path).stdout.strip())
-    assert read_meta(dirty)["git"] == {"commit": commit, "branch": "trunk", "dirty": True}
+    assert read_meta(dirty)["git"] == {
+        "commit": commit, "branch": "trunk", "dirty": True, "root": str(tmp_path.resolve()), "patch": True,
+    }
+    assert "+print('v2')" in (dirty / "code.diff").read_text()
 
     # Outside a repository there is simply nothing to record.
     outside = tmp_path.parent / (tmp_path.name + "-plain")

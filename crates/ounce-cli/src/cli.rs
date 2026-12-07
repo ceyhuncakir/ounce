@@ -78,6 +78,9 @@ pub enum Command {
     History(HistoryArgs),
     /// Print a run's events
     Events(EventsArgs),
+    /// Print what a run's program printed
+    #[command(visible_alias = "output")]
+    Logs(LogsArgs),
     /// Show statistics of weights and gradients
     Weights(WeightsArgs),
     /// List a run's artifacts
@@ -87,6 +90,10 @@ pub enum Command {
     /// Open the live dashboard
     #[command(visible_alias = "watch")]
     Ui(UiArgs),
+    /// Ask running runs to stop at their next opportunity
+    Stop(StopArgs),
+    /// Print how to get back the code, packages and command of a run
+    Reproduce(ReproduceArgs),
     /// Add or remove tags on a run
     Tag(TagArgs),
     /// Set a run's notes
@@ -109,7 +116,7 @@ pub struct RunFilter {
     /// Only runs of this project
     #[arg(short, long)]
     pub project: Option<String>,
-    /// Only runs in this state: running, finished, failed, interrupted, crashed
+    /// Only runs in this state: running, finished, failed, interrupted, stopped, crashed
     #[arg(short, long)]
     pub status: Option<String>,
     /// Only runs with this tag (repeat to require several)
@@ -247,6 +254,61 @@ pub struct EventsArgs {
     /// Print one JSON object per event
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct LogsArgs {
+    /// Run to read [default: latest]
+    pub run: Option<String>,
+    /// Show the last N lines
+    #[arg(short = 'n', long, default_value_t = 50, value_name = "N")]
+    pub lines: usize,
+    /// Show every line
+    #[arg(short, long)]
+    pub all: bool,
+    /// Keep printing as the program prints, until the run ends
+    #[arg(short, long)]
+    pub follow: bool,
+    /// Only what went to standard error
+    #[arg(long, conflicts_with = "stdout")]
+    pub stderr: bool,
+    /// Only what went to standard output
+    #[arg(long)]
+    pub stdout: bool,
+    /// Start each line with the time it was printed
+    #[arg(short, long)]
+    pub time: bool,
+    /// Print one JSON object per line
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct StopArgs {
+    /// Runs to stop
+    #[arg(required = true)]
+    pub runs: Vec<String>,
+    /// Why, for the record
+    #[arg(short = 'm', long, value_name = "TEXT")]
+    pub reason: Option<String>,
+    /// Wait until the runs have ended
+    #[arg(short, long)]
+    pub wait: bool,
+    /// With --wait: give up after this many seconds
+    #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+    pub timeout: u64,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ReproduceArgs {
+    /// Run to reproduce [default: latest]
+    pub run: Option<String>,
+    /// Print only the uncommitted changes, as a patch for `git apply`
+    #[arg(long, conflicts_with = "packages")]
+    pub diff: bool,
+    /// Print only the installed packages, for `pip install -r`
+    #[arg(long)]
+    pub packages: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -410,6 +472,22 @@ mod tests {
             vec!["ounce", "--dir", "/tmp/x", "--color", "never", "ls"],
             vec!["ounce", "ls", "--dir", "/tmp/x"],
             vec!["ounce", "completions", "zsh"],
+            vec!["ounce", "logs"],
+            vec!["ounce", "output", "latest", "-f", "--stderr", "-t"],
+            vec!["ounce", "logs", "-n", "5", "--json"],
+            vec![
+                "ounce",
+                "stop",
+                "a",
+                "b",
+                "-m",
+                "flat",
+                "--wait",
+                "--timeout",
+                "10",
+            ],
+            vec!["ounce", "reproduce"],
+            vec!["ounce", "reproduce", "latest", "--diff"],
             vec!["ounce", "--style", "ascii", "plot"],
             vec!["ounce", "plot", "--style", "braille"],
             vec!["ounce", "ui", "--style", "line"],
@@ -429,6 +507,9 @@ mod tests {
             vec!["ounce", "ls", "--agg", "median"],
             vec!["ounce", "plot", "--smooth", "lots"],
             vec!["ounce", "plot", "--style", "crayon"],
+            vec!["ounce", "stop"],
+            vec!["ounce", "logs", "--stderr", "--stdout"],
+            vec!["ounce", "reproduce", "--diff", "--packages"],
         ] {
             assert!(
                 Cli::try_parse_from(&args).is_err(),

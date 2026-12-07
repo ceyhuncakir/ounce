@@ -136,6 +136,7 @@ impl PyRun {
         capture_git = true,
         system_interval = 10.0,
         flush_interval = 0.5,
+        total_steps = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn start(
@@ -154,6 +155,7 @@ impl PyRun {
         capture_git: bool,
         system_interval: f64,
         flush_interval: f64,
+        total_steps: Option<u64>,
     ) -> PyResult<PyRun> {
         let config = json_object(config, "config")?;
         let env = json_object(env, "env")?;
@@ -198,6 +200,9 @@ impl PyRun {
         }
         if let Some(command) = command {
             init = init.command(command);
+        }
+        if let Some(steps) = total_steps {
+            init = init.total_steps(steps);
         }
         for (key, value) in env {
             init = init.env(key, value);
@@ -323,6 +328,31 @@ impl PyRun {
 
     fn set_tags(&self, tags: Vec<String>) {
         self.run.set_tags(tags);
+    }
+
+    /// Record text the program printed, in whatever pieces it came.
+    fn write_output(&self, err: bool, text: &str) {
+        self.run.write_output(err, text);
+    }
+
+    /// Whether `ounce stop` asked this run to stop.
+    fn should_stop(&self) -> bool {
+        self.run.should_stop()
+    }
+
+    /// The reason given with the request to stop, or `None` without one.
+    #[getter]
+    fn stop_reason(&self) -> Option<String> {
+        self.run.stop_reason()
+    }
+
+    fn set_total_steps(&self, steps: u64) {
+        self.run.set_total_steps(steps);
+    }
+
+    /// Record the installed packages, one `name==version` per line.
+    fn record_packages(&self, requirements: String) {
+        self.run.record_packages(requirements);
     }
 
     fn set_notes(&self, notes: String) {

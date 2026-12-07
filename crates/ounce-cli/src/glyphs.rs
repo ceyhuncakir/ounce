@@ -127,6 +127,9 @@ pub struct Glyphs {
     pub bars: &'static [char],
     /// Light to dark, for heatmaps.
     pub shades: &'static [char],
+    /// The done and the remaining part of a progress bar.
+    pub bar_done: char,
+    pub bar_left: char,
 
     // -- text ----------------------------------------------------------------
     pub ellipsis: char,
@@ -141,6 +144,7 @@ pub struct Glyphs {
     pub failed: &'static str,
     pub crashed: &'static str,
     pub interrupted: &'static str,
+    pub stopped: &'static str,
     pub idle: &'static str,
     /// Beside a run that is on the charts, in its colour.
     pub pin: &'static str,
@@ -176,6 +180,8 @@ const LINE: Glyphs = Glyphs {
     spark: &EIGHTHS,
     bars: &EIGHTHS,
     shades: &['░', '▒', '▓', '█'],
+    bar_done: '█',
+    bar_left: '░',
     ellipsis: '…',
     sep: " · ",
     times: '×',
@@ -184,6 +190,7 @@ const LINE: Glyphs = Glyphs {
     failed: "✗",
     crashed: "!",
     interrupted: "■",
+    stopped: "□",
     idle: "○",
     pin: "▌",
     caret: "▏",
@@ -218,6 +225,8 @@ const ASCII: Glyphs = Glyphs {
     spark: &['_', '.', '-', '\''],
     bars: &['_', '.', ':', '|', '#'],
     shades: &['.', ':', '=', '#', '@'],
+    bar_done: '#',
+    bar_left: '-',
     ellipsis: '~',
     sep: " | ",
     times: 'x',
@@ -226,6 +235,7 @@ const ASCII: Glyphs = Glyphs {
     failed: "x",
     crashed: "!",
     interrupted: "#",
+    stopped: "=",
     idle: "o",
     pin: "|",
     caret: "_",
@@ -265,7 +275,7 @@ mod tests {
             let mut text = String::new();
             text.extend([
                 g.axis_v, g.axis_h, g.tick_y, g.tick_x, g.origin, g.whisker, g.point, g.swatch,
-                g.ellipsis, g.times,
+                g.ellipsis, g.times, g.bar_done, g.bar_left,
             ]);
             text.extend(g.markers);
             text.extend(g.grid);
@@ -277,6 +287,7 @@ mod tests {
                 g.failed,
                 g.crashed,
                 g.interrupted,
+                g.stopped,
                 g.idle,
                 g.pin,
                 g.caret,

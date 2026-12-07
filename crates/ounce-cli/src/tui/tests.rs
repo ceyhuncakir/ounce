@@ -56,6 +56,8 @@ impl Fixture {
         }
         alpha.event(Level::Info, "epoch one finished");
         alpha.event_with(Level::Warn, "learning rate reduced", json!({"lr": 0.0001}));
+        alpha.write_output(false, "starting epoch 1\n");
+        alpha.write_output(true, "\x1b[33mlearning rate reduced\x1b[0m\n");
         for (step, scale) in [(0u64, 0.1f32), (30, 0.2), (59, 0.4)] {
             let weights: Vec<f32> = (0..500).map(|i| ((i % 21) as f32 - 10.0) * scale).collect();
             alpha.log_tensor_stats(
@@ -151,7 +153,7 @@ fn the_first_screen_lists_runs_and_charts_the_newest() {
         .map(|n| text.find(n).unwrap())
         .collect();
     assert!(order[0] < order[1] && order[1] < order[2], "{text}");
-    assert!(text.contains("1 Charts") && text.contains("6 Artifacts"));
+    assert!(text.contains("1 Charts") && text.contains("7 Artifacts"));
     // gamma's only metric, with its NaN shown as the latest value.
     assert!(text.contains(" loss ") && text.contains("nan"), "{text}");
     assert!(text.contains("gamma failed"), "{text}");
@@ -248,9 +250,19 @@ fn every_tab_shows_what_the_run_recorded() {
     );
 
     press(&mut app, KeyCode::Char('4'));
-    assert!(screen(&mut app).contains("no system samples yet"));
+    assert_eq!(app.tab, Tab::Output);
+    let text = screen(&mut app);
+    assert!(text.contains("starting epoch 1"), "{text}");
+    // The program's colour codes are taken out, not shown as rubbish.
+    assert!(
+        text.contains("  learning rate reduced") && !text.contains("[33m"),
+        "{text}"
+    );
 
     press(&mut app, KeyCode::Char('5'));
+    assert!(screen(&mut app).contains("no system samples yet"));
+
+    press(&mut app, KeyCode::Char('6'));
     let text = screen(&mut app);
     assert!(
         text.contains("encoder.weight") && text.contains("20×25"),
@@ -274,7 +286,7 @@ fn every_tab_shows_what_the_run_recorded() {
     press(&mut app, KeyCode::Down);
     assert_eq!(app.tensor, 1, "the selection stops at the last tensor");
 
-    press(&mut app, KeyCode::Char('6'));
+    press(&mut app, KeyCode::Char('7'));
     let text = screen(&mut app);
     assert!(
         text.contains("checkpoint") && text.contains("v0") && text.contains("best"),
@@ -293,8 +305,9 @@ fn every_tab_shows_what_the_run_recorded() {
     press(&mut app, KeyCode::Home);
     for (key, message) in [
         ('3', "no events"),
-        ('5', "no weight statistics"),
-        ('6', "no artifacts"),
+        ('6', "no weight statistics"),
+        ('4', "no output"),
+        ('7', "no artifacts"),
     ] {
         press(&mut app, KeyCode::Char(key));
         assert!(screen(&mut app).contains(message), "{message}");
@@ -521,7 +534,7 @@ fn an_empty_store_explains_how_to_start() {
         KeyCode::Char(' '),
         KeyCode::Right,
         KeyCode::Enter,
-        KeyCode::Char('5'),
+        KeyCode::Char('6'),
         KeyCode::Down,
         KeyCode::Char('/'),
         KeyCode::Char('a'),
@@ -573,6 +586,84 @@ fn help_quit_and_small_windows() {
         "{narrow}"
     );
     assert!(has_chart(&narrow));
+}
+
+#[test]
+fn a_run_with_a_total_shows_how_far_along_it_is() {
+    let fixture = Fixture::new("progress");
+    let run = ounce::init("proj")
+        .store(fixture.dir.join("store"))
+        .name("long-haul")
+        .capture_git(false)
+        .system_interval(None)
+        .flush_interval(Duration::from_millis(5))
+        .total_steps(400)
+        .start()
+        .unwrap();
+    for _ in 0..100 {
+        run.log([("loss", 1.0)]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    run.write_output(false, "still going\n");
+    run.flush().unwrap();
+    let mut app = fixture.app();
+    // Under the charts: the share done and the time left.
+    let text = screen(&mut app);
+    let status = text
+        .lines()
+        .find(|l| l.contains("long-haul running"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        status.contains("step 99 · 25% · ") && status.contains(" left"),
+        "{status}"
+    );
+
+    press(&mut app, KeyCode::Char('2'));
+    let text = screen(&mut app);
+    // A quarter of the bar is filled.
+    assert!(
+        text.contains("progress  ██████░░░░░░░░░░░░░░░░░░ 25% of 400 steps"),
+        "{text}"
+    );
+    assert!(text.contains("speed") && text.contains("steps/s"), "{text}");
+    assert!(
+        text.contains("left") && text.contains("(done around "),
+        "{text}"
+    );
+
+    // Asked to stop: the overview says so while the run is still going.
+    app.current().unwrap().request_stop("plateau").unwrap();
+    let text = screen(&mut app);
+    assert!(
+        text.contains("asked to stop") && text.contains(": plateau"),
+        "{text}"
+    );
+
+    // New output arrives in the Output tab while it is open.
+    press(&mut app, KeyCode::Char('4'));
+    assert!(screen(&mut app).contains("still going"));
+    run.write_output(true, "one more line\n");
+    run.flush().unwrap();
+    app.refresh_data();
+    assert!(screen(&mut app).contains("one more line"));
+
+    app.look = Look::Ascii;
+    press(&mut app, KeyCode::Char('2'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("progress  ######------------------ 25% of 400 steps"),
+        "{text}"
+    );
+    assert!(text.is_ascii(), "{text}");
+
+    run.finish().unwrap();
+    app.refresh_runs().unwrap();
+    let text = screen(&mut app);
+    assert!(
+        !text.contains(" left") && !text.contains("asked to stop"),
+        "{text}"
+    );
+    assert!(text.contains("25% of 400 steps"), "{text}");
 }
 
 #[test]
@@ -653,7 +744,7 @@ fn the_ascii_style_never_leaves_ascii() {
     assert_eq!(app.current().unwrap().meta.name, "alpha");
     check(&mut app, "two runs");
     press(&mut app, KeyCode::Char('c'));
-    for tab in '1'..='6' {
+    for tab in '1'..='7' {
         press(&mut app, KeyCode::Char(tab));
         check(&mut app, &format!("tab {tab}"));
         press(&mut app, KeyCode::Right);

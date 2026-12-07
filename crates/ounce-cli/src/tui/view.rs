@@ -27,6 +27,7 @@ fn status_mark(status: Status, glyphs: &Glyphs) -> (&'static str, Style) {
         Status::Failed => (glyphs.failed, Style::new().fg(Color::Red)),
         Status::Crashed => (glyphs.crashed, Style::new().fg(Color::Red)),
         Status::Interrupted => (glyphs.interrupted, Style::new().fg(Color::Yellow)),
+        Status::Stopped => (glyphs.stopped, Style::new().fg(Color::Yellow)),
     }
 }
 
@@ -260,12 +261,23 @@ fn draw_main(buf: &mut Buffer, area: Rect, app: &mut App) {
                 Span::styled(format!(" {name} "), BOLD),
                 Span::styled(
                     format!(
-                        "{}{sep}{}{sep}{} ",
+                        "{}{sep}{}{sep}{}{} ",
                         status,
                         fmt::duration(run.runtime_at(app.now)),
                         run.last_step()
                             .map(|s| format!("step {}", fmt::count(s)))
                             .unwrap_or_else(|| "no steps".into()),
+                        // How far along, and how long still, when known.
+                        match (run.progress(), run.eta_at(app.now)) {
+                            (Some(share), Some(left)) => format!(
+                                "{sep}{}{sep}{} left",
+                                fmt::percent(share),
+                                fmt::duration(left),
+                                sep = glyphs.sep
+                            ),
+                            (Some(share), None) => format!("{}{}", glyphs.sep, fmt::percent(share)),
+                            _ => String::new(),
+                        },
                         sep = glyphs.sep,
                     ),
                     DIM,
@@ -296,6 +308,18 @@ fn draw_main(buf: &mut Buffer, area: Rect, app: &mut App) {
                     buf,
                     inner,
                     &["no events", "", "record one with run.event(\"message\")"],
+                );
+            } else {
+                draw_scrolling(buf, inner, app, lines, true);
+            }
+        }
+        Tab::Output => {
+            let lines = output_lines(app);
+            if lines.is_empty() {
+                hint(
+                    buf,
+                    inner,
+                    &["no output", "", "what the program prints shows up here"],
                 );
             } else {
                 draw_scrolling(buf, inner, app, lines, true);
@@ -666,6 +690,47 @@ fn overview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             }),
         ),
     ];
+    if let (Some(share), Some(total)) = (run.progress(), meta.total_steps) {
+        const BAR: usize = 24;
+        let done = ((share * BAR as f64).floor() as usize).min(BAR);
+        rows.push((
+            "progress".into(),
+            vec![
+                Span::styled(
+                    glyphs.bar_done.to_string().repeat(done),
+                    Style::new().fg(Color::Green),
+                ),
+                Span::styled(glyphs.bar_left.to_string().repeat(BAR - done), DIM),
+                Span::raw(format!(
+                    " {} of {} steps",
+                    fmt::percent(share),
+                    fmt::count(total)
+                )),
+            ],
+        ));
+    }
+    if let Some(rate) = run.rate_at(app.now) {
+        rows.push(("speed".into(), text(fmt::rate(rate))));
+    }
+    if let Some(left) = run.eta_at(app.now) {
+        rows.push((
+            "left".into(),
+            vec![
+                Span::styled(fmt::duration(left), Style::new().fg(Color::Green)),
+                Span::raw(format!(" (done around {})", fmt::clock(app.now + left))),
+            ],
+        ));
+    }
+    if let (Status::Running, Some(request)) = (status, run.stop_request()) {
+        let mut said = format!("asked to stop {}", fmt::ago(app.now, request.t));
+        if !request.reason.is_empty() {
+            said.push_str(&format!(": {}", request.reason));
+        }
+        rows.push((
+            "stop".into(),
+            vec![Span::styled(said, Style::new().fg(Color::Yellow))],
+        ));
+    }
     if !meta.host.is_empty() {
         rows.push((
             "host".into(),
@@ -812,6 +877,28 @@ fn event_lines(app: &App) -> Vec<Line<'static>> {
                 spans.push(Span::styled(format!("  {}", extra.join(" ")), DIM));
             }
             Line::from(spans)
+        })
+        .collect()
+}
+
+/// What the program printed, a line each, with the time it was printed.
+fn output_lines(app: &App) -> Vec<Line<'static>> {
+    let Some(data) = app.current().and_then(|run| app.data(&run.meta.id)) else {
+        return Vec::new();
+    };
+    data.output
+        .iter()
+        .map(|record| {
+            // The program's colour codes mean nothing in here.
+            let text = fmt::strip_escapes(&record.text).replace('\t', "    ");
+            Line::from(vec![
+                Span::styled(format!(" {}  ", fmt::clock(record.t)), DIM),
+                if record.err {
+                    Span::styled(text, Style::new().fg(Color::Yellow))
+                } else {
+                    Span::raw(text)
+                },
+            ])
         })
         .collect()
 }
@@ -1142,6 +1229,7 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
         glyphs.failed,
         glyphs.crashed,
         glyphs.interrupted,
+        glyphs.stopped,
     ]
     .join(" ");
     let keys: Vec<(String, String)> = [
@@ -1149,7 +1237,7 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
         (arrows("← →", "h l"), "switch between runs and the view"),
         ("space".into(), "pin a run: pinned runs share the charts"),
         ("c".into(), "unpin every run"),
-        ("tab  1-6".into(), "change view"),
+        ("tab  1-7".into(), "change view"),
         ("enter  z".into(), "zoom the selected chart, and back"),
         ("[ ]  pgup pgdn".into(), "previous and next page"),
         ("g G  home end".into(), "first and last"),
@@ -1162,7 +1250,7 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
         ("?".into(), "this help"),
         ("q  ctrl-c".into(), "quit"),
         (String::new(), ""),
-        (marks, "running finished failed crashed interrupted"),
+        (marks, "running finished failed crashed interrupted stopped"),
         (glyphs.pin.into(), "the run's colour on the charts"),
         (String::new(), "any key closes this"),
     ]

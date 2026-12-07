@@ -74,6 +74,75 @@ pub fn compact(v: f64) -> String {
     }
 }
 
+/// A speed: `12.5 steps/s`, or `8.2 s/step` when a step takes over a second.
+pub fn rate(steps_per_second: f64) -> String {
+    if !steps_per_second.is_finite() || steps_per_second <= 0.0 {
+        "-".to_owned()
+    } else if steps_per_second >= 1.0 {
+        format!("{} steps/s", num(round_to(steps_per_second, 3)))
+    } else {
+        format!("{} s/step", num(round_to(1.0 / steps_per_second, 3)))
+    }
+}
+
+/// Round to a number of significant digits.
+fn round_to(v: f64, digits: i32) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return v;
+    }
+    let scale = 10f64.powi(digits - 1 - v.abs().log10().floor() as i32);
+    (v * scale).round() / scale
+}
+
+/// A share of the whole: `0%`, `37%`, `100%`. Never `100%` before the end.
+pub fn percent(fraction: f64) -> String {
+    let shown = if fraction >= 1.0 {
+        100.0
+    } else {
+        (fraction * 100.0).floor().clamp(0.0, 99.0)
+    };
+    format!("{shown:.0}%")
+}
+
+/// Text without the escape sequences terminals use for colour and cursor
+/// movement.
+pub fn strip_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            // Control sequence: parameters, then one final letter.
+            Some('[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // Operating system command: up to a bell or a string terminator.
+            Some(']') => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            // A two-character sequence.
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 /// A length of time: `45s`, `2m 03s`, `1h 05m`, `3d 4h`.
 pub fn duration(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
@@ -269,6 +338,37 @@ mod tests {
         assert_eq!(compact(999_999_999.0), "1B");
         assert_eq!(compact(-3e9), "-3B");
         assert_eq!(compact(0.25), "0.25");
+    }
+
+    #[test]
+    fn speeds_shares_and_escapes() {
+        assert_eq!(rate(12.5), "12.5 steps/s");
+        assert_eq!(rate(1234.567), "1230 steps/s");
+        assert_eq!(rate(1.0), "1 steps/s");
+        assert_eq!(rate(0.1), "10 s/step");
+        assert_eq!(rate(0.0123), "81.3 s/step");
+        assert_eq!(rate(0.0), "-");
+        assert_eq!(rate(f64::NAN), "-");
+
+        assert_eq!(percent(0.0), "0%");
+        assert_eq!(percent(0.375), "37%");
+        assert_eq!(percent(0.999), "99%");
+        assert_eq!(percent(1.0), "100%");
+        assert_eq!(percent(7.0), "100%");
+
+        assert_eq!(strip_escapes("plain"), "plain");
+        assert_eq!(
+            strip_escapes("\x1b[1;31mred\x1b[0m and \x1b[32mgreen\x1b[m"),
+            "red and green"
+        );
+        assert_eq!(strip_escapes("\x1b[2K\x1b[1Gline"), "line");
+        assert_eq!(strip_escapes("\x1b]0;title\x07text"), "text");
+        assert_eq!(
+            strip_escapes("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+        assert_eq!(strip_escapes("cut \x1b"), "cut ");
+        assert_eq!(strip_escapes("é ✓ \x1b[0m"), "é ✓ ");
     }
 
     #[test]

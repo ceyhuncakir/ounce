@@ -177,6 +177,10 @@ pub(crate) fn run_json(run: &RunInfo, now: f64) -> Value {
         "ended": run.meta.ended,
         "runtime": run.runtime_at(now),
         "step": run.last_step(),
+        "total_steps": run.meta.total_steps,
+        "progress": run.progress(),
+        "steps_per_second": run.rate_at(now),
+        "eta": run.eta_at(now),
         "tags": run.meta.tags,
         "notes": run.meta.notes,
         "config": run.meta.config,
@@ -263,6 +267,28 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         Align::Right,
         cells(&|r| Cell::new(r.last_step().map(fmt::count).unwrap_or_else(|| "-".into()))),
     ));
+    // How far along, for runs that said how far they mean to go; and how
+    // long the ones still going have left.
+    if runs.iter().any(|r| r.progress().is_some()) {
+        columns.push(Column::new(
+            "DONE",
+            Align::Right,
+            cells(&|r| match r.progress() {
+                Some(share) => Cell::new(fmt::percent(share)),
+                None => Cell::painted("-", Paint::DIM),
+            }),
+        ));
+    }
+    if runs.iter().any(|r| r.eta_at(ctx.now).is_some()) {
+        columns.push(Column::new(
+            "LEFT",
+            Align::Right,
+            cells(&|r| match r.eta_at(ctx.now) {
+                Some(seconds) => Cell::painted(fmt::duration(seconds), Paint::GREEN),
+                None => Cell::painted("-", Paint::DIM),
+            }),
+        ));
+    }
 
     for key in split_keys(&args.config) {
         columns.push(Column::new(

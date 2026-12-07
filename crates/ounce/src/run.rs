@@ -20,11 +20,16 @@ use serde_json::{Map, Value};
 
 use crate::artifact::{ArtifactOptions, ingest};
 use crate::error::{Error, Result};
-use crate::meta::{FORMAT_VERSION, GitInfo, RunMeta, Status, update_meta};
+use crate::meta::{FORMAT_VERSION, GitInfo, RunMeta, Status, StopRequest, update_meta};
 use crate::names;
-use crate::record::{ArtifactRecord, EventRecord, Level, TensorRecord, write_scalar_line};
-use crate::store::{ARTIFACTS_FILE, EVENTS_FILE, RunInfo, SYSTEM_FILE, Store, TENSORS_FILE};
-use crate::summary::{METRICS_FILE, SUMMARY_FILE, Summary};
+use crate::record::{
+    ArtifactRecord, EventRecord, Level, LineBuffer, OutputRecord, TensorRecord, write_scalar_line,
+};
+use crate::store::{
+    ARTIFACTS_FILE, DIFF_FILE, EVENTS_FILE, OUTPUT_FILE, PACKAGES_FILE, RunInfo, STOP_FILE,
+    SYSTEM_FILE, Store, TENSORS_FILE,
+};
+use crate::summary::{METRICS_FILE, Pace, SUMMARY_FILE, Summary};
 use crate::system::Sampler;
 use crate::tensor::{DEFAULT_BINS, TensorStats};
 use crate::util::{hostname, now, random_id, valid_ident, write_atomic};
@@ -32,6 +37,19 @@ use crate::util::{hostname, now, random_id, valid_ident, write_atomic};
 /// Messages waiting for the writer. When the queue is full, logging blocks
 /// until the writer catches up instead of growing without bound.
 const QUEUE_CAPACITY: usize = 8192;
+
+/// How much printed output is kept per run. A loop that prints without end
+/// should fill a log, not the disk.
+const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// The largest set of uncommitted changes that is saved with a run.
+const PATCH_LIMIT: usize = 10 * 1024 * 1024;
+
+/// How many untracked files are listed by name.
+const UNTRACKED_LIMIT: usize = 100;
+
+/// How often the writer looks for a request to stop.
+const STOP_CHECK: Duration = Duration::from_secs(1);
 
 type MetaChange = Box<dyn FnOnce(&mut RunMeta) + Send>;
 
@@ -49,6 +67,17 @@ pub(crate) enum Msg {
     Event(EventRecord),
     Tensor(Box<TensorRecord>),
     Artifact(Box<ArtifactRecord>),
+    /// Text the program printed, in whatever pieces it printed it.
+    Output {
+        err: bool,
+        t: f64,
+        text: String,
+    },
+    /// A small file to keep next to the run's data, replaced whole.
+    File {
+        name: &'static str,
+        bytes: Vec<u8>,
+    },
     Meta(MetaChange),
     Flush(SyncSender<()>),
     Finish {
@@ -139,8 +168,10 @@ pub struct Init {
     tags: Vec<String>,
     notes: Option<String>,
     command: Option<Vec<String>>,
+    cwd: Option<PathBuf>,
     env: Map<String, Value>,
     capture_git: bool,
+    total_steps: Option<u64>,
     system_interval: Option<Duration>,
     flush_interval: Duration,
     heartbeat_interval: Duration,
@@ -170,8 +201,10 @@ impl Init {
             tags: Vec::new(),
             notes: None,
             command: None,
+            cwd: None,
             env: Map::new(),
             capture_git: true,
+            total_steps: None,
             system_interval: Some(Duration::from_secs(10)),
             flush_interval: Duration::from_millis(500),
             heartbeat_interval: Duration::from_secs(5),
@@ -254,16 +287,30 @@ impl Init {
         self
     }
 
+    /// The directory the program is run from, and whose git state is
+    /// recorded. Defaults to the current directory.
+    pub fn working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
     /// Record a fact about the environment, such as a library version.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.env.insert(key.into(), value.into());
         self
     }
 
-    /// Whether to record the git commit, branch and dirty state of the
-    /// working directory. On by default.
+    /// Whether to record the state of the code: the git commit and branch,
+    /// and the uncommitted changes as a patch. On by default.
     pub fn capture_git(mut self, yes: bool) -> Self {
         self.capture_git = yes;
+        self
+    }
+
+    /// How many steps the run means to take. With it, readers can show how
+    /// far along the run is and when it will be done.
+    pub fn total_steps(mut self, steps: u64) -> Self {
+        self.total_steps = Some(steps);
         self
     }
 
@@ -296,7 +343,10 @@ impl Init {
             return Err(Error::invalid("run name must be visible text on one line"));
         }
         let store = Store::find_or_create(self.store.as_deref())?;
-        let cwd = std::env::current_dir().unwrap_or_default();
+        let cwd = self
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
         let existing = match &self.resume {
             Resume::No => None,
@@ -351,6 +401,9 @@ impl Init {
                     if let Some(notes) = settings.notes {
                         m.notes = notes;
                     }
+                    if settings.total_steps.is_some() {
+                        m.total_steps = settings.total_steps;
+                    }
                 })?;
                 (meta, info.dir, info.summary)
             }
@@ -389,6 +442,7 @@ impl Init {
                     env: self.env.clone(),
                     error: None,
                     resumes: 0,
+                    total_steps: self.total_steps,
                 };
                 meta.save(&dir)?;
                 (meta, dir, Summary::default())
@@ -402,6 +456,7 @@ impl Init {
                 dir: dir.clone(),
                 meta: meta.clone(),
                 summary: Summary::default(),
+                as_of: None,
             };
             for record in info.artifacts()? {
                 match artifacts.get(&record.name) {
@@ -413,14 +468,19 @@ impl Init {
             }
         }
 
+        // A request to stop was meant for the stretch of work it arrived in.
+        let _ = std::fs::remove_file(dir.join(STOP_FILE));
+
         let last_step = Arc::new(AtomicI64::new(summary.step.map(|s| s as i64).unwrap_or(-1)));
         let error = Arc::new(Mutex::new(None));
+        let stop = Arc::new(StopFlag::default());
         let writer = Writer::open(
             dir.clone(),
             summary,
             self.flush_interval,
             self.heartbeat_interval,
             Arc::clone(&error),
+            Arc::clone(&stop),
         )?;
         let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE_CAPACITY);
         let worker = thread::Builder::new()
@@ -433,8 +493,9 @@ impl Init {
             .and_then(|interval| Sampler::spawn(interval, tx.clone(), Arc::clone(&last_step)));
         let capture = self.capture_git.then(|| {
             let tx = tx.clone();
+            let dir = dir.clone();
             thread::spawn(move || {
-                if let Some(git) = git_info(&cwd) {
+                if let Some(git) = git_info(&cwd, &dir) {
                     let _ = tx.send(Msg::Meta(Box::new(move |m| m.git = Some(git))));
                 }
             })
@@ -451,6 +512,8 @@ impl Init {
                 last_step,
                 closed: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
+                stop,
+                stop_seen: AtomicBool::new(false),
                 owner_pid: std::process::id(),
                 generation: fork::generation(),
                 error,
@@ -493,8 +556,21 @@ fn create_run_dir(store: &Store, wanted: Option<&str>) -> Result<(String, PathBu
     Err(Error::invalid("could not find an unused run id"))
 }
 
-fn git_info(cwd: &Path) -> Option<GitInfo> {
-    let git = |args: &[&str]| -> Option<String> {
+/// A clone address without the user name and password some carry.
+fn without_credentials(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..host_end].rfind('@') {
+            return format!("{scheme}://{}", &rest[at + 1..]);
+        }
+    }
+    url.to_owned()
+}
+
+/// The state of the code in `cwd`. Uncommitted changes are written to
+/// `run_dir` as a patch, so that the run can be reproduced exactly.
+fn git_info(cwd: &Path, run_dir: &Path) -> Option<GitInfo> {
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
         let output = Command::new("git")
             .args(args)
             .current_dir(cwd)
@@ -504,18 +580,70 @@ fn git_info(cwd: &Path) -> Option<GitInfo> {
             .stderr(Stdio::null())
             .output()
             .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        output.status.success().then_some(output.stdout)
     };
-    let commit = git(&["rev-parse", "HEAD"]).filter(|c| !c.is_empty())?;
-    Some(GitInfo {
+    let text = |args: &[&str]| -> Option<String> {
+        git(args).map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+    };
+    let commit = text(&["rev-parse", "HEAD"]).filter(|c| !c.is_empty())?;
+    let mut info = GitInfo {
         commit,
-        branch: git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default(),
-        dirty: git(&["status", "--porcelain", "--untracked-files=no"])
+        branch: text(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default(),
+        dirty: text(&["status", "--porcelain", "--untracked-files=no"])
             .is_some_and(|out| !out.is_empty()),
-    })
+        root: text(&["rev-parse", "--show-toplevel"]).unwrap_or_default(),
+        remote: text(&["config", "--get", "remote.origin.url"])
+            .map(|url| without_credentials(&url))
+            .unwrap_or_default(),
+        ..GitInfo::default()
+    };
+    // Paths in a patch count from the top of the working tree; so should
+    // these.
+    let top = if info.root.is_empty() {
+        "."
+    } else {
+        &info.root
+    };
+    info.untracked = text(&["-C", top, "ls-files", "--others", "--exclude-standard"])
+        .map(|out| {
+            out.lines()
+                .filter(|line| !line.is_empty())
+                .take(UNTRACKED_LIMIT)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let patch_path = run_dir.join(DIFF_FILE);
+    let patch = if info.dirty {
+        git(&["diff", "HEAD", "--binary"])
+    } else {
+        None
+    };
+    match patch {
+        Some(patch) if patch.len() <= PATCH_LIMIT => {
+            info.patch = write_atomic(&patch_path, &patch).is_ok();
+        }
+        Some(patch) => {
+            info.patch_note = format!(
+                "the uncommitted changes come to {} MB, more than is saved",
+                patch.len() / (1024 * 1024)
+            );
+        }
+        None => {}
+    }
+    if !info.patch {
+        // One left by an earlier stretch of the run would be a lie now.
+        let _ = std::fs::remove_file(&patch_path);
+    }
+    Some(info)
+}
+
+/// A request to stop, as the writer found it and as the program sees it.
+#[derive(Default)]
+struct StopFlag {
+    requested: AtomicBool,
+    reason: Mutex<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +671,9 @@ struct Shared {
     last_step: Arc<AtomicI64>,
     closed: AtomicBool,
     detached: AtomicBool,
+    stop: Arc<StopFlag>,
+    /// The program asked whether to stop and was told yes.
+    stop_seen: AtomicBool,
     owner_pid: u32,
     /// The fork generation this handle was created in.
     generation: u32,
@@ -603,6 +734,13 @@ impl Shared {
         if self.closed.swap(true, Ordering::SeqCst) {
             return self.background_error();
         }
+        // A program that was told to stop and then ended in good order did
+        // as it was asked, which is not the same as running to the end.
+        let status = if status == Status::Finished && self.stop_seen.load(Ordering::Relaxed) {
+            Status::Stopped
+        } else {
+            status
+        };
         drop(lock(&self.sampler).take());
         if let Some(capture) = lock(&self.capture).take() {
             let _ = capture.join();
@@ -828,6 +966,66 @@ impl Run {
         Ok(record)
     }
 
+    /// Record text the program printed: to standard error if `err`, else to
+    /// standard output. Pass it as it comes; it is put together into lines,
+    /// and a progress bar that redraws itself is kept in its final state.
+    pub fn write_output(&self, err: bool, text: impl Into<String>) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.shared.send(Msg::Output {
+                err,
+                t: now(),
+                text,
+            });
+        }
+    }
+
+    /// Whether someone asked the run to stop, with `ounce stop`.
+    ///
+    /// Cheap enough to call every step. A run that ends normally after this
+    /// returned `true` is recorded as stopped rather than finished.
+    ///
+    /// ```no_run
+    /// # let run = ounce::init("demo").start()?;
+    /// for step in 0..1_000_000 {
+    ///     // ... one step of training ...
+    ///     if run.should_stop() {
+    ///         break; // save a checkpoint, then let the run finish
+    ///     }
+    /// }
+    /// # Ok::<(), ounce::Error>(())
+    /// ```
+    pub fn should_stop(&self) -> bool {
+        let shared = &self.shared;
+        let asked = shared.stop.requested.load(Ordering::Relaxed) && shared.owned();
+        if asked {
+            shared.stop_seen.store(true, Ordering::Relaxed);
+        }
+        asked
+    }
+
+    /// The reason given with the request to stop, if there is a request.
+    pub fn stop_reason(&self) -> Option<String> {
+        let stop = &self.shared.stop;
+        stop.requested
+            .load(Ordering::Relaxed)
+            .then(|| lock(&stop.reason).clone())
+    }
+
+    /// Say, or correct, how many steps the run means to take.
+    pub fn set_total_steps(&self, steps: u64) {
+        self.change_meta(move |m| m.total_steps = Some(steps));
+    }
+
+    /// Record which packages are installed: one `name==version` per line,
+    /// the form `pip install -r` reads.
+    pub fn record_packages(&self, requirements: impl Into<String>) {
+        self.shared.send(Msg::File {
+            name: PACKAGES_FILE,
+            bytes: requirements.into().into_bytes(),
+        });
+    }
+
     fn change_meta(&self, change: impl FnOnce(&mut RunMeta) + Send + 'static) {
         self.shared.send(Msg::Meta(Box::new(change)));
     }
@@ -977,15 +1175,22 @@ struct Writer {
     events: JsonlFile,
     tensors: JsonlFile,
     artifacts: JsonlFile,
+    output: JsonlFile,
+    /// Printed text waiting for its newline: standard output, then error.
+    lines: [LineBuffer; 2],
+    /// The output limit was reached and said so.
+    output_full: bool,
     summary: Summary,
     buf: Vec<u8>,
     dirty: bool,
     failed: bool,
     last_flush: Instant,
     last_beat: Instant,
+    last_stop_check: Instant,
     flush_interval: Duration,
     heartbeat_interval: Duration,
     error: Arc<Mutex<Option<String>>>,
+    stop: Arc<StopFlag>,
 }
 
 impl Writer {
@@ -995,6 +1200,7 @@ impl Writer {
         flush_interval: Duration,
         heartbeat_interval: Duration,
         error: Arc<Mutex<Option<String>>>,
+        stop: Arc<StopFlag>,
     ) -> Result<Writer> {
         let mut writer = Writer {
             metrics: JsonlFile::new(dir.join(METRICS_FILE)),
@@ -1002,16 +1208,26 @@ impl Writer {
             events: JsonlFile::new(dir.join(EVENTS_FILE)),
             tensors: JsonlFile::new(dir.join(TENSORS_FILE)),
             artifacts: JsonlFile::new(dir.join(ARTIFACTS_FILE)),
+            output: JsonlFile::new(dir.join(OUTPUT_FILE)),
+            lines: Default::default(),
+            output_full: false,
             dir,
-            summary,
+            // Speed is measured within one stretch of work: the time a run
+            // spent stopped before a resume is not part of it.
+            summary: Summary {
+                pace: Pace::default(),
+                ..summary
+            },
             buf: Vec::with_capacity(256),
             dirty: false,
             failed: false,
             last_flush: Instant::now(),
             last_beat: Instant::now(),
+            last_stop_check: Instant::now(),
             flush_interval,
             heartbeat_interval,
             error,
+            stop,
         };
         // The metrics file is opened right away: the digest's byte count
         // must describe the real file from the first moment.
@@ -1092,6 +1308,13 @@ impl Writer {
                 }
                 return;
             }
+            Msg::File { name, bytes } => {
+                let path = self.dir.join(name);
+                if let Err(e) = write_atomic(&path, &bytes) {
+                    self.fail(&path, e);
+                }
+                return;
+            }
             _ if self.failed => return,
             _ => {}
         }
@@ -1103,6 +1326,7 @@ impl Writer {
                     }
                     self.summary.step = Some(step);
                     self.summary.records += 1;
+                    self.summary.pace.tick(step, t);
                 }
             }
             Msg::System { step, t, values } => {
@@ -1111,7 +1335,71 @@ impl Writer {
             Msg::Event(event) => self.append(|w| &mut w.events, &event),
             Msg::Tensor(tensor) => self.append(|w| &mut w.tensors, &*tensor),
             Msg::Artifact(artifact) => self.append(|w| &mut w.artifacts, &*artifact),
-            Msg::Meta(_) | Msg::Flush(_) | Msg::Finish { .. } => {}
+            Msg::Output { err, t, text } => {
+                // On a terminal the two streams share one screen: a line
+                // printed on one lands after whatever the other had left
+                // unfinished, a progress bar for instance. Keep that order.
+                if text.contains('\n')
+                    && let Some(unfinished) = self.lines[usize::from(!err)].finish()
+                {
+                    self.output_line(t, !err, unfinished);
+                }
+                let mut complete = Vec::new();
+                self.lines[usize::from(err)].push(&text, |line| complete.push(line));
+                for line in complete {
+                    self.output_line(t, err, line);
+                }
+            }
+            Msg::Meta(_) | Msg::File { .. } | Msg::Flush(_) | Msg::Finish { .. } => {}
+        }
+    }
+
+    fn output_line(&mut self, t: f64, err: bool, text: String) {
+        if self.output_full {
+            return;
+        }
+        if self.output.len >= OUTPUT_LIMIT {
+            self.output_full = true;
+            let note = OutputRecord {
+                t,
+                err: true,
+                text: format!(
+                    "ounce: {} MB of output recorded; the rest is not kept",
+                    OUTPUT_LIMIT / (1024 * 1024)
+                ),
+            };
+            return self.append(|w| &mut w.output, &note);
+        }
+        self.append(|w| &mut w.output, &OutputRecord { t, err, text });
+    }
+
+    /// Notice a request to stop, once, and pass it on to the program.
+    fn look_for_stop(&mut self) {
+        if self.stop.requested.load(Ordering::Relaxed)
+            || self.last_stop_check.elapsed() < STOP_CHECK
+        {
+            return;
+        }
+        self.last_stop_check = Instant::now();
+        let Ok(bytes) = std::fs::read(self.dir.join(STOP_FILE)) else {
+            return;
+        };
+        let request: StopRequest = serde_json::from_slice(&bytes).unwrap_or_default();
+        *lock(&self.stop.reason) = request.reason.clone();
+        self.stop.requested.store(true, Ordering::SeqCst);
+        let event = EventRecord {
+            t: now(),
+            s: self.summary.step,
+            level: Level::Warn,
+            msg: "stop requested".to_owned(),
+            data: if request.reason.is_empty() {
+                Value::Null
+            } else {
+                serde_json::json!({ "reason": request.reason })
+            },
+        };
+        if !self.failed {
+            self.append(|w| &mut w.events, &event);
         }
     }
 
@@ -1124,12 +1412,13 @@ impl Writer {
 
     /// Push everything to disk and refresh the digest and heartbeat.
     fn flush(&mut self) {
-        let files: [fn(&mut Writer) -> &mut JsonlFile; 5] = [
+        let files: [fn(&mut Writer) -> &mut JsonlFile; 6] = [
             |w| &mut w.metrics,
             |w| &mut w.system,
             |w| &mut w.events,
             |w| &mut w.tensors,
             |w| &mut w.artifacts,
+            |w| &mut w.output,
         ];
         for which in files {
             let file = which(self);
@@ -1148,6 +1437,7 @@ impl Writer {
     }
 
     fn tick(&mut self) {
+        self.look_for_stop();
         let now = Instant::now();
         let flush_due = self.dirty && now.duration_since(self.last_flush) >= self.flush_interval;
         let beat_due = now.duration_since(self.last_beat) >= self.heartbeat_interval;
@@ -1165,12 +1455,22 @@ impl Writer {
         };
         interval
             .saturating_sub(since.elapsed())
+            .min(STOP_CHECK)
             .max(Duration::from_millis(1))
     }
 
     fn finish(&mut self, status: Status, error: Option<String>) {
-        self.flush();
+        // Text that was still waiting for its newline: the last state of a
+        // progress bar, a prompt, the start of a line cut short.
         let ended = now();
+        for err in [false, true] {
+            if !self.failed
+                && let Some(line) = self.lines[usize::from(err)].finish()
+            {
+                self.output_line(ended, err, line);
+            }
+        }
+        self.flush();
         let result = update_meta(&self.dir, |m| {
             m.runtime += (ended - m.started).max(0.0);
             m.status = status;
@@ -1201,5 +1501,31 @@ fn worker(rx: Receiver<Msg>, mut writer: Writer) {
             }
         }
         writer.tick();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_addresses_lose_their_passwords() {
+        for (given, kept) in [
+            (
+                "https://alice:ghp_secret@github.com/a/b.git",
+                "https://github.com/a/b.git",
+            ),
+            ("https://token@host.example/a/b", "https://host.example/a/b"),
+            ("https://github.com/a/b.git", "https://github.com/a/b.git"),
+            // The user name of an ssh address is no secret.
+            ("git@github.com:a/b.git", "git@github.com:a/b.git"),
+            ("ssh://git@host:2222/a/b.git", "ssh://host:2222/a/b.git"),
+            // An @ further along is part of the path.
+            ("https://host/a@b/c", "https://host/a@b/c"),
+            ("/srv/git/project.git", "/srv/git/project.git"),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(given), kept, "{given}");
+        }
     }
 }

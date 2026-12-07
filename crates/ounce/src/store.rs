@@ -10,7 +10,12 @@
 //!     events.jsonl     events
 //!     tensors.jsonl    weight and gradient statistics
 //!     artifacts.jsonl  artifact versions
+//!     output.jsonl     what the program printed
+//!     code.diff        uncommitted changes when the run started
+//!     requirements.txt installed packages
+//!     stop.json        a request to stop, left by `ounce stop`
 //!   objects/<aa>/<sha256>   artifact contents, stored once per distinct file
+//!   mirror.json        present in a copy of a store from another machine
 //! ```
 
 use std::collections::HashSet;
@@ -19,11 +24,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Error, Result};
-use crate::meta::{META_FILE, RunMeta, Status};
-use crate::record::{ArtifactRecord, EventRecord, Scalars, TensorRecord, read_jsonl};
+use crate::meta::{META_FILE, RunMeta, Status, StopRequest};
+use crate::record::{ArtifactRecord, EventRecord, OutputRecord, Scalars, TensorRecord, read_jsonl};
 use crate::summary::{METRICS_FILE, Summary};
-use crate::util::{hostname, now, pid_alive, valid_ident};
+use crate::util::{hostname, now, pid_alive, valid_ident, write_atomic};
 
 /// Name of the directory a store lives in when it is found by walking up
 /// from the working directory.
@@ -35,6 +42,11 @@ pub(crate) const SYSTEM_FILE: &str = "system.jsonl";
 pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 pub(crate) const TENSORS_FILE: &str = "tensors.jsonl";
 pub(crate) const ARTIFACTS_FILE: &str = "artifacts.jsonl";
+pub(crate) const OUTPUT_FILE: &str = "output.jsonl";
+pub(crate) const DIFF_FILE: &str = "code.diff";
+pub(crate) const PACKAGES_FILE: &str = "requirements.txt";
+pub(crate) const STOP_FILE: &str = "stop.json";
+const MIRROR_FILE: &str = "mirror.json";
 
 /// A "running" run whose process has not written for this long is taken to
 /// have crashed. The writer proves it is alive every few seconds.
@@ -44,6 +56,18 @@ pub const STALE_AFTER_SECS: f64 = 30.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Store {
     root: PathBuf,
+}
+
+/// Marks a store as a copy of one that lives elsewhere, brought up to date
+/// by `ounce sync`. A copy cannot know what happened after its last sync, so
+/// its runs are judged as of that moment, and nothing should be written to
+/// it by hand.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Mirror {
+    /// Where the original is: `host:path`, or a path.
+    pub source: String,
+    /// When the copy was last brought up to date (Unix seconds).
+    pub synced: f64,
 }
 
 /// What [`Store::gc`] removed.
@@ -79,6 +103,19 @@ impl Store {
 
     pub fn exists(&self) -> bool {
         self.runs_dir().is_dir()
+    }
+
+    /// What this store is a copy of, if it is one.
+    pub fn mirror(&self) -> Option<Mirror> {
+        let bytes = fs::read(self.root.join(MIRROR_FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Mark this store as a copy, or record a fresh sync.
+    pub fn set_mirror(&self, mirror: &Mirror) -> Result<()> {
+        let path = self.root.join(MIRROR_FILE);
+        let bytes = serde_json::to_vec(mirror).map_err(|e| Error::json(&path, e))?;
+        write_atomic(&path, &bytes).map_err(|e| Error::io(&path, e))
     }
 
     /// Create the directories of a store if they are missing.
@@ -147,12 +184,14 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::io(&dir, e)),
         };
+        let as_of = self.mirror().map(|m| m.synced);
         let mut runs: Vec<RunInfo> = entries
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
             // A directory without readable metadata is a run being created
             // this instant, or debris; either way not something to list.
             .filter_map(|path| RunInfo::load(&path).ok())
+            .map(|run| RunInfo { as_of, ..run })
             .collect();
         runs.sort_by(|a, b| {
             b.meta
@@ -179,7 +218,11 @@ impl Store {
         if !dir.join(META_FILE).is_file() {
             return Err(Error::RunNotFound(id.to_owned()));
         }
-        RunInfo::load(&dir)
+        let as_of = self.mirror().map(|m| m.synced);
+        Ok(RunInfo {
+            as_of,
+            ..RunInfo::load(&dir)?
+        })
     }
 
     /// Find one run by a human-friendly reference. See [`pick`].
@@ -326,6 +369,9 @@ pub struct RunInfo {
     pub dir: PathBuf,
     pub meta: RunMeta,
     pub summary: Summary,
+    /// In a copy of a store from elsewhere: when it was last synced. The
+    /// run is judged as of then, since nothing later is known about it.
+    pub as_of: Option<f64>,
 }
 
 impl RunInfo {
@@ -336,6 +382,7 @@ impl RunInfo {
             dir: dir.to_path_buf(),
             meta,
             summary,
+            as_of: None,
         })
     }
 
@@ -357,14 +404,21 @@ impl RunInfo {
         if self.meta.status != Status::Running {
             return self.meta.status;
         }
+        // Only the original can ask the operating system about the process.
         let same_host = !self.meta.host.is_empty() && self.meta.host == hostname();
-        if same_host && !pid_alive(self.meta.pid) {
+        if self.as_of.is_none() && same_host && !pid_alive(self.meta.pid) {
             return Status::Crashed;
         }
-        if now - self.last_sign_of_life() > STALE_AFTER_SECS {
+        if self.clock(now) - self.last_sign_of_life() > STALE_AFTER_SECS {
             return Status::Crashed;
         }
         Status::Running
+    }
+
+    /// The latest moment anything is known about this run: now, or the last
+    /// sync of a copy.
+    fn clock(&self, now: f64) -> f64 {
+        self.as_of.map_or(now, |synced| synced.min(now))
     }
 
     fn last_sign_of_life(&self) -> f64 {
@@ -378,12 +432,47 @@ impl RunInfo {
 
     pub fn runtime_at(&self, now: f64) -> f64 {
         let current = match self.status_at(now) {
-            Status::Running => now - self.meta.started,
+            Status::Running => self.clock(now) - self.meta.started,
             Status::Crashed => self.last_sign_of_life() - self.meta.started,
             // `runtime` already includes the final stretch.
             _ => 0.0,
         };
         self.meta.runtime + current.max(0.0)
+    }
+
+    /// How much of the run is done, from 0 to 1, when it said how many
+    /// steps it means to take.
+    pub fn progress(&self) -> Option<f64> {
+        let total = self.meta.total_steps.filter(|total| *total > 0)?;
+        let done = self.summary.step.map_or(0, |step| step.saturating_add(1));
+        Some((done as f64 / total as f64).min(1.0))
+    }
+
+    /// Steps per second: lately while the run is going, over the whole
+    /// stretch once it has ended.
+    pub fn rate_at(&self, now: f64) -> Option<f64> {
+        if self.status_at(now) == Status::Running {
+            self.summary.pace.recent()
+        } else {
+            self.summary.pace.overall()
+        }
+    }
+
+    /// Seconds until a running run reaches its last step, at the speed it
+    /// has been going lately.
+    pub fn eta_at(&self, now: f64) -> Option<f64> {
+        if self.status_at(now) != Status::Running {
+            return None;
+        }
+        let total = self.meta.total_steps?;
+        let done = self.summary.step.map_or(0, |step| step.saturating_add(1));
+        let rate = self.summary.pace.recent()?;
+        let since_last = self
+            .summary
+            .pace
+            .last
+            .map_or(0.0, |mark| self.clock(now) - mark.0);
+        Some((total.saturating_sub(done) as f64 / rate - since_last.max(0.0)).max(0.0))
     }
 
     /// When the run stopped, or last showed activity if it is still going.
@@ -415,6 +504,39 @@ impl RunInfo {
         self.dir.join(ARTIFACTS_FILE)
     }
 
+    pub fn output_path(&self) -> PathBuf {
+        self.dir.join(OUTPUT_FILE)
+    }
+
+    /// The uncommitted changes the run was started with, as a patch. Only
+    /// there when [`crate::GitInfo::patch`] says so.
+    pub fn diff_path(&self) -> PathBuf {
+        self.dir.join(DIFF_FILE)
+    }
+
+    /// The packages that were installed, one `name==version` per line.
+    pub fn packages_path(&self) -> PathBuf {
+        self.dir.join(PACKAGES_FILE)
+    }
+
+    /// A request for the run to stop, if one was made.
+    pub fn stop_request(&self) -> Option<StopRequest> {
+        let bytes = fs::read(self.dir.join(STOP_FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Ask the run to stop. The run notices within a second or two, and
+    /// stops when its program next asks [`crate::Run::should_stop`].
+    pub fn request_stop(&self, reason: &str) -> Result<()> {
+        let path = self.dir.join(STOP_FILE);
+        let request = StopRequest {
+            t: now(),
+            reason: reason.to_owned(),
+        };
+        let bytes = serde_json::to_vec(&request).map_err(|e| Error::json(&path, e))?;
+        write_atomic(&path, &bytes).map_err(|e| Error::io(&path, e))
+    }
+
     /// The full history of every scalar metric.
     pub fn scalars(&self) -> Result<Scalars> {
         let path = self.metrics_path();
@@ -439,6 +561,12 @@ impl RunInfo {
 
     pub fn artifacts(&self) -> Result<Vec<ArtifactRecord>> {
         let path = self.artifacts_path();
+        read_jsonl(&path).map_err(|e| Error::io(path, e))
+    }
+
+    /// What the program printed, line by line.
+    pub fn output(&self) -> Result<Vec<OutputRecord>> {
+        let path = self.output_path();
         read_jsonl(&path).map_err(|e| Error::io(path, e))
     }
 }

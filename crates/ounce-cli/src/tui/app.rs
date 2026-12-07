@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use ounce::{
-    ArtifactRecord, EventRecord, RunInfo, Scalars, Status, Store, Tail, TensorRecord, parse_jsonl,
+    ArtifactRecord, EventRecord, OutputRecord, RunInfo, Scalars, Status, Store, Tail, TensorRecord,
+    parse_jsonl,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -25,16 +26,18 @@ pub(crate) enum Tab {
     Charts,
     Overview,
     Events,
+    Output,
     System,
     Weights,
     Artifacts,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 6] = [
+    pub(crate) const ALL: [Tab; 7] = [
         Tab::Charts,
         Tab::Overview,
         Tab::Events,
+        Tab::Output,
         Tab::System,
         Tab::Weights,
         Tab::Artifacts,
@@ -45,6 +48,7 @@ impl Tab {
             Tab::Charts => "Charts",
             Tab::Overview => "Overview",
             Tab::Events => "Events",
+            Tab::Output => "Output",
             Tab::System => "System",
             Tab::Weights => "Weights",
             Tab::Artifacts => "Artifacts",
@@ -81,7 +85,8 @@ pub(crate) struct RunData {
     pub events: Vec<EventRecord>,
     pub tensors: Vec<TensorRecord>,
     pub artifacts: Vec<ArtifactRecord>,
-    tails: [Tail; 5],
+    pub output: Vec<OutputRecord>,
+    tails: [Tail; 6],
 }
 
 impl RunData {
@@ -92,12 +97,14 @@ impl RunData {
             events: Vec::new(),
             tensors: Vec::new(),
             artifacts: Vec::new(),
+            output: Vec::new(),
             tails: [
                 Tail::new(run.metrics_path()),
                 Tail::new(run.system_path()),
                 Tail::new(run.events_path()),
                 Tail::new(run.tensors_path()),
                 Tail::new(run.artifacts_path()),
+                Tail::new(run.output_path()),
             ],
         }
     }
@@ -116,7 +123,8 @@ impl RunData {
                     1 => self.system = Scalars::default(),
                     2 => self.events.clear(),
                     3 => self.tensors.clear(),
-                    _ => self.artifacts.clear(),
+                    4 => self.artifacts.clear(),
+                    _ => self.output.clear(),
                 }
                 changed = true;
             }
@@ -131,9 +139,12 @@ impl RunData {
                 3 => self
                     .tensors
                     .extend(parse_jsonl::<TensorRecord>(&chunk.bytes)),
-                _ => self
+                4 => self
                     .artifacts
                     .extend(parse_jsonl::<ArtifactRecord>(&chunk.bytes)),
+                _ => self
+                    .output
+                    .extend(parse_jsonl::<OutputRecord>(&chunk.bytes)),
             }
         }
         changed
@@ -452,7 +463,7 @@ impl App {
             KeyCode::BackTab => {
                 self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()])
             }
-            KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='7') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char('s') => self.smooth = (self.smooth + 1) % SMOOTHING.len(),
             KeyCode::Char('y') => self.log_y = !self.log_y,
             KeyCode::Char('x') => self.x_time = !self.x_time,
@@ -587,7 +598,7 @@ impl App {
                     _ => {}
                 }
             }
-            Tab::Overview | Tab::Events | Tab::Artifacts => match code {
+            Tab::Overview | Tab::Events | Tab::Output | Tab::Artifacts => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.follow = false;
                     self.scroll = self.scroll.saturating_sub(1);
