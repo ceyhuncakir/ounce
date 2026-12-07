@@ -10,7 +10,7 @@ use crate::Ctx;
 use crate::chart::sparkline;
 use crate::cli::ShowArgs;
 use crate::fmt;
-use crate::style::{Align, Cell, Paint, Table, truncate};
+use crate::style::{Align, Cell, Paint, Table};
 
 /// Write `key  value` lines with the keys padded to a common width.
 fn pairs(ctx: &mut Ctx<'_>, rows: &[(String, String)]) -> Result<()> {
@@ -32,6 +32,7 @@ fn heading(ctx: &mut Ctx<'_>, title: &str) -> Result<()> {
 }
 
 pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
+    let glyphs = ctx.glyphs();
     let run = ctx.run_or_latest(args.run.as_deref())?;
     if args.json {
         return show_json(ctx, &run);
@@ -82,7 +83,7 @@ pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
     if !meta.command.is_empty() {
         rows.push((
             "command".to_owned(),
-            truncate(
+            glyphs.truncate(
                 &meta.command.join(" "),
                 ctx.width.saturating_sub(14).max(20),
             ),
@@ -194,10 +195,10 @@ pub fn show(ctx: &mut Ctx<'_>, args: &ShowArgs) -> Result<()> {
             };
             let trend = scalars
                 .get(name)
-                .map(|s| sparkline(&s.values, 24))
+                .map(|s| sparkline(&s.values, 24, glyphs))
                 .unwrap_or_default();
             table.row(vec![
-                Cell::new(format!("  {}", truncate(name, 40))),
+                Cell::new(format!("  {}", glyphs.truncate(name, 40))),
                 last,
                 Cell::new(number(m.min())),
                 Cell::painted(

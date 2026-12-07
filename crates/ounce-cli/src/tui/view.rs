@@ -12,21 +12,29 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use super::app::{App, Focus, Grid, Input, Tab};
 use crate::chart::{self, Chart, XAxis, bars, heatmap, sparkline};
 use crate::fmt;
+use crate::glyphs::Glyphs;
 use crate::series;
-use crate::style::{self, Align, Cell, Table, truncate};
+use crate::style::{self, Align, Cell, Table};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const PLAIN_TEXT: style::Style = style::Style { color: false };
 
-fn status_mark(status: Status) -> (&'static str, Style) {
+fn status_mark(status: Status, glyphs: &Glyphs) -> (&'static str, Style) {
     match status {
-        Status::Running => ("●", Style::new().fg(Color::Green)),
-        Status::Finished => ("✓", Style::new().fg(Color::Gray)),
-        Status::Failed => ("✗", Style::new().fg(Color::Red)),
-        Status::Crashed => ("!", Style::new().fg(Color::Red)),
-        Status::Interrupted => ("■", Style::new().fg(Color::Yellow)),
+        Status::Running => (glyphs.running, Style::new().fg(Color::Green)),
+        Status::Finished => (glyphs.finished, Style::new().fg(Color::Gray)),
+        Status::Failed => (glyphs.failed, Style::new().fg(Color::Red)),
+        Status::Crashed => (glyphs.crashed, Style::new().fg(Color::Red)),
+        Status::Interrupted => (glyphs.interrupted, Style::new().fg(Color::Yellow)),
     }
+}
+
+/// A frame with a title, drawn in the current style.
+fn framed<'a>(glyphs: &Glyphs, focused: bool) -> Block<'a> {
+    Block::bordered()
+        .border_set(glyphs.border)
+        .border_style(border(focused))
 }
 
 fn border(focused: bool) -> Style {
@@ -48,9 +56,8 @@ fn hint(buf: &mut Buffer, area: Rect, lines: &[&str]) {
         if y >= area.bottom() {
             break;
         }
-        let text = truncate(text, area.width as usize);
-        let x = area.x + area.width.saturating_sub(style::width(&text) as u16) / 2;
-        buf.set_string(x, y, text, DIM);
+        let x = area.x + area.width.saturating_sub(style::width(text) as u16) / 2;
+        buf.set_stringn(x, y, text, area.width as usize, DIM);
     }
 }
 
@@ -93,11 +100,12 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_footer(buf, footer, app);
     if app.help {
-        draw_help(buf, area);
+        draw_help(buf, area, app);
     }
 }
 
 fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
+    let sep = app.look.glyphs().sep;
     let running = app
         .runs()
         .filter(|r| r.status_at(app.now) == Status::Running)
@@ -119,13 +127,13 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
         DIM,
     )];
     if running > 0 {
-        right.push(Span::styled(" · ", DIM));
+        right.push(Span::styled(sep, DIM));
         right.push(Span::styled(
             format!("{running} running"),
             Style::new().fg(Color::Green),
         ));
     }
-    right.push(Span::styled(format!(" · {} ", fmt::clock(app.now)), DIM));
+    right.push(Span::styled(format!("{sep}{} ", fmt::clock(app.now)), DIM));
     let right = Line::from(right);
     let width = right.width() as u16;
     if width + 20 < area.width {
@@ -134,6 +142,7 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
 }
 
 fn draw_runs(buf: &mut Buffer, area: Rect, app: &mut App) {
+    let glyphs = app.look.glyphs();
     let focused = app.focus == Focus::Runs;
     let count = app.runs().len();
     let title = if app.run_filter.is_empty() && app.input != Some(Input::Runs) {
@@ -145,7 +154,7 @@ fn draw_runs(buf: &mut Buffer, area: Rect, app: &mut App) {
             app.run_filter
         )
     };
-    let block = Block::bordered().title(title).border_style(border(focused));
+    let block = framed(glyphs, focused).title(title);
     let inner = block.inner(area);
     block.render(area, buf);
     app.runs_page = inner.height.max(1) as usize;
@@ -177,12 +186,12 @@ fn draw_runs(buf: &mut Buffer, area: Rect, app: &mut App) {
     for (row, (index, run)) in app.runs().enumerate().skip(offset).take(height).enumerate() {
         let y = inner.y + row as u16;
         let status = run.status_at(app.now);
-        let (mark, mark_style) = status_mark(status);
+        let (mark, mark_style) = status_mark(status, glyphs);
         let marker = match app.color_of(&run.meta.id) {
-            Some(color) => Span::styled("▌", Style::new().fg(chart::color(color))),
+            Some(color) => Span::styled(glyphs.pin, Style::new().fg(chart::color(color))),
             None => Span::raw(" "),
         };
-        let name = truncate(&run.meta.name, name_width);
+        let name = glyphs.truncate(&run.meta.name, name_width);
         let pad = name_width.saturating_sub(style::width(&name));
         let step = run
             .last_step()
@@ -216,6 +225,7 @@ fn draw_runs(buf: &mut Buffer, area: Rect, app: &mut App) {
 }
 
 fn draw_main(buf: &mut Buffer, area: Rect, app: &mut App) {
+    let glyphs = app.look.glyphs();
     let focused = app.focus == Focus::Main;
     let roomy = area.width >= 78;
     let mut tabs = vec![Span::raw(" ")];
@@ -238,13 +248,11 @@ fn draw_main(buf: &mut Buffer, area: Rect, app: &mut App) {
         });
         tabs.push(Span::raw("  "));
     }
-    let mut block = Block::bordered()
-        .title(Line::from(tabs))
-        .border_style(border(focused));
+    let mut block = framed(glyphs, focused).title(Line::from(tabs));
     if let Some(run) = app.current() {
         let status = run.status_at(app.now);
-        let (mark, mark_style) = status_mark(status);
-        let name = truncate(&run.meta.name, (area.width as usize / 3).max(8));
+        let (mark, mark_style) = status_mark(status, glyphs);
+        let name = glyphs.truncate(&run.meta.name, (area.width as usize / 3).max(8));
         block = block.title_bottom(
             Line::from(vec![
                 Span::raw(" "),
@@ -252,12 +260,13 @@ fn draw_main(buf: &mut Buffer, area: Rect, app: &mut App) {
                 Span::styled(format!(" {name} "), BOLD),
                 Span::styled(
                     format!(
-                        "{} · {} · {} ",
+                        "{}{sep}{}{sep}{} ",
                         status,
                         fmt::duration(run.runtime_at(app.now)),
                         run.last_step()
                             .map(|s| format!("step {}", fmt::count(s)))
-                            .unwrap_or_else(|| "no steps".into())
+                            .unwrap_or_else(|| "no steps".into()),
+                        sep = glyphs.sep,
                     ),
                     DIM,
                 ),
@@ -402,10 +411,11 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
         (first + per_page).min(names.len())
     };
 
+    let sep = app.look.glyphs().sep;
     let mut notes: Vec<Span> = vec![Span::raw(" ")];
     let mut note = |text: String, style: Style| {
         if notes.len() > 1 {
-            notes.push(Span::styled(" · ", DIM));
+            notes.push(Span::styled(sep, DIM));
         }
         notes.push(Span::styled(text, style));
     };
@@ -465,13 +475,14 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         XAxis::Step
     };
     let weight = app.smoothing();
+    let glyphs = app.look.glyphs();
 
     let mut lines: Vec<chart::Line> = Vec::new();
     let mut legend: Vec<Line<'static>> = Vec::new();
     let mut title = vec![Span::styled(
         format!(
             " {} ",
-            truncate(name, (area.width as usize).saturating_sub(12).max(8))
+            glyphs.truncate(name, (area.width as usize).saturating_sub(12).max(8))
         ),
         if selected {
             Style::new()
@@ -495,22 +506,10 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         if weight > 0.0 {
             let mut smoothed = raw.clone();
             series::smooth(&mut smoothed, weight);
-            lines.push(chart::Line {
-                color,
-                faint: true,
-                points: raw,
-            });
-            lines.push(chart::Line {
-                color,
-                faint: false,
-                points: smoothed,
-            });
+            lines.push(chart::Line::new(color, raw).faint());
+            lines.push(chart::Line::new(color, smoothed));
         } else {
-            lines.push(chart::Line {
-                color,
-                faint: false,
-                points: raw,
-            });
+            lines.push(chart::Line::new(color, raw));
         }
         let Some(last) = series.last() else { continue };
         let value_style = if last.is_finite() {
@@ -524,9 +523,10 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
             let (min, max) = finite.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
                 (lo.min(v), hi.max(v))
             });
+            let swatch = glyphs.swatch.to_string().repeat(3);
             let mut spans = vec![
-                Span::styled(" ● ", Style::new().fg(color)),
-                Span::raw(format!("{}  ", truncate(&run.meta.name, 28))),
+                Span::styled(format!(" {swatch} "), Style::new().fg(color)),
+                Span::raw(format!("{}  ", glyphs.truncate(&run.meta.name, 28))),
                 Span::styled(format!("last {}", fmt::num(last)), value_style),
             ];
             if min <= max {
@@ -563,6 +563,8 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
         lines: &lines,
         x_axis: axis,
         log_y: app.log_y,
+        look: app.look,
+        grid: true,
     }
     .render(chart_area, buf);
     for (i, line) in legend.iter().take(legend_rows as usize).enumerate() {
@@ -573,6 +575,22 @@ fn draw_panel(buf: &mut Buffer, area: Rect, app: &App, name: &str, selected: boo
 // ---------------------------------------------------------------------------
 // Text tabs
 // ---------------------------------------------------------------------------
+
+/// Colour the small graphic that ends a table row: everything after the
+/// last run of two spaces.
+fn tint_last_column(line: Line<'static>, color: Color) -> Line<'static> {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    match text.trim_end().rfind("  ") {
+        Some(at) => {
+            let (before, graphic) = text.split_at(at + 2);
+            Line::from(vec![
+                Span::raw(before.to_owned()),
+                Span::styled(graphic.to_owned(), Style::new().fg(color)),
+            ])
+        }
+        None => line,
+    }
+}
 
 /// Lines of an aligned table: the header dim, the rest plain.
 fn table_lines(table: &Table, indent: &str) -> Vec<Line<'static>> {
@@ -611,9 +629,10 @@ fn overview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let Some(run) = app.current() else {
         return Vec::new();
     };
+    let glyphs = app.look.glyphs();
     let meta = &run.meta;
     let status = run.status_at(app.now);
-    let (mark, mark_style) = status_mark(status);
+    let (mark, mark_style) = status_mark(status, glyphs);
     let mut lines = vec![Line::from(vec![
         Span::styled(format!(" {mark} "), mark_style),
         Span::styled(meta.name.clone(), BOLD),
@@ -656,10 +675,7 @@ fn overview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if !meta.command.is_empty() {
         rows.push((
             "command".into(),
-            text(truncate(
-                &meta.command.join(" "),
-                width.saturating_sub(14).max(20),
-            )),
+            text(glyphs.truncate(&meta.command.join(" "), width.saturating_sub(14).max(20))),
         ));
     }
     if let Some(git) = &meta.git {
@@ -732,24 +748,34 @@ fn overview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             .column("MEAN", Align::Right)
             .column("COUNT", Align::Right)
             .column("TREND", Align::Left);
+        // Whether each row ends in a trend, which is drawn in colour.
+        let mut drawn: Vec<bool> = Vec::new();
         for (name, m) in &run.summary.metrics {
             let number = |v: Option<f64>| v.map(fmt::num).unwrap_or_else(|| "-".into());
+            let trend = scalars
+                .and_then(|s| s.get(name))
+                .map(|s| sparkline(&s.values, 20, glyphs))
+                .unwrap_or_default();
+            drawn.push(!trend.trim().is_empty());
             table.row(vec![
-                Cell::new(truncate(name, 36)),
+                Cell::new(glyphs.truncate(name, 36)),
                 Cell::new(fmt::num(m.last.0)),
                 Cell::new(number(m.min())),
                 Cell::new(number(m.max())),
                 Cell::new(number(m.mean())),
                 Cell::new(fmt::count(m.total())),
-                Cell::new(
-                    scalars
-                        .and_then(|s| s.get(name))
-                        .map(|s| sparkline(&s.values, 20))
-                        .unwrap_or_default(),
-                ),
+                Cell::new(trend),
             ]);
         }
-        lines.extend(table_lines(&table, "  "));
+        let mut rows = table_lines(&table, "  ").into_iter();
+        lines.extend(rows.next());
+        lines.extend(rows.zip(drawn).map(|(row, drawn)| {
+            if drawn {
+                tint_last_column(row, Color::Cyan)
+            } else {
+                row
+            }
+        }));
     }
     lines
 }
@@ -856,6 +882,7 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
     }
     app.tensor = app.tensor.min(count - 1);
     let app = &*app;
+    let glyphs = app.look.glyphs();
     let rows = app.tensor_rows();
 
     let mut table = Table::new()
@@ -890,18 +917,17 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
             problems.push(format!("{} inf", fmt::count(stats.inf)));
         }
         table.row(vec![
-            Cell::new(truncate(&record.name, 32)),
+            Cell::new(glyphs.truncate(&record.name, 32)),
             Cell::new(&record.kind),
-            Cell::new(fmt::shape(&record.shape)),
+            Cell::new(fmt::shape(&record.shape, glyphs.times)),
             Cell::new(number(stats.mean.0)),
             Cell::new(number(stats.std.0)),
             Cell::new(number(stats.norm.0)),
             Cell::new(format!("{zeros:.0}%")),
-            Cell::new(bars(&stats.hist.rebin(
-                stats.hist.lo.0,
-                stats.hist.hi.0,
-                20,
-            ))),
+            Cell::new(bars(
+                &stats.hist.rebin(stats.hist.lo.0, stats.hist.hi.0, 20),
+                glyphs,
+            )),
             Cell::new(problems.join(", ")),
         ]);
     }
@@ -966,8 +992,9 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
         Span::styled(format!(" {} ", selected.name), BOLD),
         Span::styled(
             format!(
-                "{} · distribution over {} snapshot{}",
+                "{}{}distribution over {} snapshot{}",
                 selected.kind,
+                glyphs.sep,
                 history.len(),
                 if history.len() == 1 { "" } else { "s" }
             ),
@@ -1003,7 +1030,7 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
     } else {
         Color::Cyan
     };
-    heatmap(&columns, map, color, buf);
+    heatmap(&columns, map, color, glyphs, buf);
     let label_x = |label: &str| map.x - 1 - label.len() as u16;
     buf.set_string(label_x(&top_label), map.y, &top_label, DIM);
     buf.set_string(label_x(&bottom_label), map.bottom() - 1, &bottom_label, DIM);
@@ -1028,6 +1055,7 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
 // ---------------------------------------------------------------------------
 
 fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
+    let glyphs = app.look.glyphs();
     if let Some(input) = app.input {
         let (label, value) = match input {
             Input::Runs => ("filter runs", &app.run_filter),
@@ -1036,44 +1064,44 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         let line = Line::from(vec![
             Span::styled(format!(" {label}: "), Style::new().fg(Color::Yellow)),
             Span::raw(value.clone()),
-            Span::styled("▏", Style::new().fg(Color::Yellow)),
-            Span::styled("   enter keeps it · esc clears it", DIM),
+            Span::styled(glyphs.caret, Style::new().fg(Color::Yellow)),
+            Span::styled(format!("   enter keeps it{}esc clears it", glyphs.sep), DIM),
         ]);
         buf.set_line(area.x, area.y, &line, area.width);
         return;
     }
     let keys: &[(&str, &str)] = match (app.focus, app.tab) {
         (Focus::Runs, _) => &[
-            ("↑↓", "run"),
+            (glyphs.key_up_down, "run"),
             ("space", "pin to compare"),
-            ("→", "open"),
+            (glyphs.key_right, "open"),
             ("/", "filter"),
             ("tab", "view"),
             ("?", "help"),
             ("q", "quit"),
         ],
         (Focus::Main, Tab::Charts | Tab::System) => &[
-            ("←↑↓→", "chart"),
+            (glyphs.key_all_ways, "chart"),
             ("enter", "zoom"),
-            ("[ ]", "page"),
             ("s", "smooth"),
             ("y", "log"),
             ("x", "time"),
+            ("d", "style"),
             ("/", "filter"),
             ("?", "help"),
             ("q", "quit"),
         ],
         (Focus::Main, Tab::Weights) => &[
-            ("↑↓", "tensor"),
+            (glyphs.key_up_down, "tensor"),
             ("/", "filter"),
-            ("←", "runs"),
+            (glyphs.key_left, "runs"),
             ("tab", "view"),
             ("?", "help"),
             ("q", "quit"),
         ],
         (Focus::Main, _) => &[
-            ("↑↓", "scroll"),
-            ("←", "runs"),
+            (glyphs.key_up_down, "scroll"),
+            (glyphs.key_left, "runs"),
             ("tab", "view"),
             ("?", "help"),
             ("q", "quit"),
@@ -1086,39 +1114,63 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     }
     buf.set_line(area.x, area.y, &Line::from(spans), area.width);
     let (text, live_style) = if app.anything_running() {
-        ("● live ", Style::new().fg(Color::Green))
+        (
+            format!("{} live ", glyphs.running),
+            Style::new().fg(Color::Green),
+        )
     } else {
-        ("○ idle ", DIM)
+        (format!("{} idle ", glyphs.idle), DIM)
     };
     if area.width > 60 {
         buf.set_string(area.right() - 7, area.y, text, live_style);
     }
 }
 
-fn draw_help(buf: &mut Buffer, area: Rect) {
-    const KEYS: [(&str, &str); 19] = [
-        ("↑ ↓  j k", "move in the focused pane"),
-        ("← →  h l", "switch between runs and the view"),
-        ("space", "pin a run: pinned runs share the charts"),
-        ("c", "unpin every run"),
-        ("tab  1-6", "change view"),
-        ("enter  z", "zoom the selected chart, and back"),
-        ("[ ]  pgup pgdn", "previous and next page"),
-        ("g G  home end", "first and last"),
-        ("s", "smoothing: off, 0.6, 0.9, 0.97, 0.99"),
-        ("y", "logarithmic vertical axis"),
-        ("x", "plot against time instead of step"),
-        ("/", "filter what the focused pane lists"),
-        ("esc", "step back: zoom, filter, pane"),
-        ("?", "this help"),
-        ("q  ctrl-c", "quit"),
-        ("", ""),
-        ("● ✓ ✗ ! ■", "running finished failed crashed interrupted"),
-        ("▌", "the run's colour on the charts"),
-        ("", "any key closes this"),
-    ];
+fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
+    let glyphs = app.look.glyphs();
+    let arrows = |keys: &str, letters: &str| {
+        if glyphs.key_up_down.is_ascii() {
+            // The ASCII style names the letter keys; the arrows work too.
+            format!("{letters}  arrows")
+        } else {
+            format!("{keys}  {letters}")
+        }
+    };
+    let marks = [
+        glyphs.running,
+        glyphs.finished,
+        glyphs.failed,
+        glyphs.crashed,
+        glyphs.interrupted,
+    ]
+    .join(" ");
+    let keys: Vec<(String, String)> = [
+        (arrows("↑ ↓", "j k"), "move in the focused pane"),
+        (arrows("← →", "h l"), "switch between runs and the view"),
+        ("space".into(), "pin a run: pinned runs share the charts"),
+        ("c".into(), "unpin every run"),
+        ("tab  1-6".into(), "change view"),
+        ("enter  z".into(), "zoom the selected chart, and back"),
+        ("[ ]  pgup pgdn".into(), "previous and next page"),
+        ("g G  home end".into(), "first and last"),
+        ("s".into(), "smoothing: off, 0.6, 0.9, 0.97, 0.99"),
+        ("y".into(), "logarithmic vertical axis"),
+        ("x".into(), "plot against time instead of step"),
+        ("d".into(), "drawing style: blocks, line, braille, ascii"),
+        ("/".into(), "filter what the focused pane lists"),
+        ("esc".into(), "step back: zoom, filter, pane"),
+        ("?".into(), "this help"),
+        ("q  ctrl-c".into(), "quit"),
+        (String::new(), ""),
+        (marks, "running finished failed crashed interrupted"),
+        (glyphs.pin.into(), "the run's colour on the charts"),
+        (String::new(), "any key closes this"),
+    ]
+    .into_iter()
+    .map(|(key, action)| (key, action.to_owned()))
+    .collect();
     let width = 66.min(area.width.saturating_sub(4));
-    let height = (KEYS.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let height = (keys.len() as u16 + 2).min(area.height.saturating_sub(2));
     let popup = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -1127,16 +1179,20 @@ fn draw_help(buf: &mut Buffer, area: Rect) {
     );
     Clear.render(popup, buf);
     let block = Block::bordered()
+        .border_set(glyphs.border)
         .title(" Keys ")
         .border_style(Style::new().fg(Color::Cyan));
     let inner = block.inner(popup);
     block.render(popup, buf);
-    let lines: Vec<Line> = KEYS
+    let lines: Vec<Line> = keys
         .iter()
         .map(|(key, action)| {
             Line::from(vec![
                 Span::styled(format!(" {key:<16}"), Style::new().fg(Color::Cyan)),
-                Span::styled(*action, if key.is_empty() { DIM } else { Style::new() }),
+                Span::styled(
+                    action.as_str(),
+                    if key.is_empty() { DIM } else { Style::new() },
+                ),
             ])
         })
         .collect();

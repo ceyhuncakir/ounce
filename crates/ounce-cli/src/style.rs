@@ -97,8 +97,8 @@ pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// Cut text to at most `max` cells, marking the cut with an ellipsis.
-pub fn truncate(text: &str, max: usize) -> String {
+/// Cut text to at most `max` cells, marking the cut with `mark`.
+pub fn truncate_with(text: &str, max: usize, mark: char) -> String {
     if width(text) <= max {
         return text.to_owned();
     }
@@ -115,7 +115,7 @@ pub fn truncate(text: &str, max: usize) -> String {
         out.push(c);
         used += w;
     }
-    out.push('…');
+    out.push(mark);
     out
 }
 
@@ -309,10 +309,11 @@ mod tests {
 
     #[test]
     fn truncation_counts_cells_not_bytes() {
-        assert_eq!(truncate("short", 10), "short");
-        assert_eq!(truncate("a-long-run-name", 8), "a-long-…");
-        assert_eq!(width(&truncate("日本語のテキスト", 7)), 7);
-        assert_eq!(truncate("x", 0), "");
+        assert_eq!(truncate_with("short", 10, '…'), "short");
+        assert_eq!(truncate_with("a-long-run-name", 8, '…'), "a-long-…");
+        assert_eq!(truncate_with("a-long-run-name", 8, '~'), "a-long-~");
+        assert_eq!(width(&truncate_with("日本語のテキスト", 7, '…')), 7);
+        assert_eq!(truncate_with("x", 0, '…'), "");
     }
 
     #[test]

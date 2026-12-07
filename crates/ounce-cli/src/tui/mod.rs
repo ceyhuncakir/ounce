@@ -22,6 +22,7 @@ pub fn run(ctx: &mut Ctx<'_>, args: &UiArgs) -> Result<()> {
     }
     let store = ctx.store()?;
     let mut app = App::new(store, args.filter.clone())?;
+    app.look = ctx.look;
     let interval = Duration::from_millis(args.interval.clamp(100, 60_000));
     // `try_init` switches to the alternate screen and installs a panic hook
     // that restores the terminal first, so a bug cannot leave it unusable.

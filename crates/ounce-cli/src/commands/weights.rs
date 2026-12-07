@@ -8,8 +8,9 @@ use crate::Ctx;
 use crate::chart::bars;
 use crate::cli::WeightsArgs;
 use crate::fmt;
+use crate::glyphs::Glyphs;
 use crate::series;
-use crate::style::{Align, Cell, Paint, Table, truncate};
+use crate::style::{Align, Cell, Paint, Table};
 
 const HIST_WIDTH: usize = 20;
 
@@ -21,11 +22,10 @@ fn number(v: f64) -> Cell {
     }
 }
 
-fn histogram(record: &TensorRecord, lo: f64, hi: f64) -> Cell {
-    Cell::painted(
-        bars(&record.stats.hist.rebin(lo, hi, HIST_WIDTH)),
-        Paint::CYAN,
-    )
+fn histogram(record: &TensorRecord, lo: f64, hi: f64, glyphs: &Glyphs) -> Cell {
+    // Empty bins on the right are blanks: leave them off the end of the line.
+    let drawn = bars(&record.stats.hist.rebin(lo, hi, HIST_WIDTH), glyphs);
+    Cell::painted(drawn.trim_end(), Paint::CYAN)
 }
 
 /// What is wrong with a tensor, if anything.
@@ -45,6 +45,7 @@ fn problems(record: &TensorRecord) -> Cell {
 }
 
 pub fn weights(ctx: &mut Ctx<'_>, args: &WeightsArgs) -> Result<()> {
+    let glyphs = ctx.glyphs();
     let run = ctx.run_or_latest(args.run.as_deref())?;
     let mut tensors = run.tensors()?;
     if tensors.is_empty() {
@@ -148,7 +149,7 @@ pub fn weights(ctx: &mut Ctx<'_>, args: &WeightsArgs) -> Result<()> {
         for record in shown {
             let stats = &record.stats;
             let mut cells = vec![
-                Cell::new(truncate(&record.name, 36)),
+                Cell::new(glyphs.truncate(&record.name, 36)),
                 Cell::painted(
                     &record.kind,
                     if record.kind == "grad" {
@@ -161,7 +162,10 @@ pub fn weights(ctx: &mut Ctx<'_>, args: &WeightsArgs) -> Result<()> {
             if args.history {
                 cells.push(Cell::new(fmt::count(record.s)));
             } else {
-                cells.push(Cell::painted(fmt::shape(&record.shape), Paint::DIM));
+                cells.push(Cell::painted(
+                    fmt::shape(&record.shape, glyphs.times),
+                    Paint::DIM,
+                ));
                 cells.push(Cell::new(fmt::compact(stats.n as f64)));
             }
             cells.extend([
@@ -190,7 +194,7 @@ pub fn weights(ctx: &mut Ctx<'_>, args: &WeightsArgs) -> Result<()> {
                 (stats.hist.lo.0, stats.hist.hi.0)
             };
             cells.push(if hi > lo {
-                histogram(record, lo, hi)
+                histogram(record, lo, hi, glyphs)
             } else {
                 Cell::painted("(single value)", Paint::DIM)
             });
@@ -211,10 +215,11 @@ pub fn weights(ctx: &mut Ctx<'_>, args: &WeightsArgs) -> Result<()> {
             ctx.out,
             "{}",
             ctx.style.dim(&format!(
-                "{} · step {} · {} parameters",
-                run.meta.name,
+                "{name}{sep}step {}{sep}{} parameters",
                 fmt::count(step),
-                fmt::compact(total as f64)
+                fmt::compact(total as f64),
+                name = run.meta.name,
+                sep = glyphs.sep,
             ))
         )?;
     }

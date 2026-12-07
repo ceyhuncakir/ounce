@@ -155,6 +155,13 @@ impl Fixture {
             .args(args)
             .env_remove("OUNCE_DIR")
             .env_remove("NO_COLOR")
+            // The drawing style follows these; pin them down.
+            .env_remove("OUNCE_STYLE")
+            .env_remove("LC_ALL")
+            .env_remove("LC_CTYPE")
+            .env_remove("TERM_PROGRAM")
+            .env("LANG", "en_US.UTF-8")
+            .env("TERM", "xterm-256color")
             .env("COLUMNS", "120")
             .stdin(Stdio::null());
         command
@@ -182,6 +189,18 @@ fn finish(mut command: Command) -> Output {
 
 fn has_braille(text: &str) -> bool {
     text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+}
+
+fn has_sextants(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{1fb00}'..='\u{1fb3b}').contains(&c))
+}
+
+/// The lines under a chart that describe one run each.
+fn legend_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.contains(" point") && l.contains("last "))
+        .collect()
 }
 
 /// One column of the run rows of `ounce ls`: the lines that start with a
@@ -411,13 +430,18 @@ fn plot_draws_charts_in_text() {
         1 + 12 + 1,
         "title, chart, one legend line:\n{out}"
     );
-    assert!(has_braille(&out) && out.contains('└') && out.contains('┤'));
+    // Curves in solid blocks by default, on box-drawing axes.
+    assert!(
+        has_sextants(&out) && out.contains('└') && out.contains('┤'),
+        "{out}"
+    );
+    assert!(!has_braille(&out), "{out}");
     assert!(
         lines.iter().all(|l| l.chars().count() <= 80),
         "fits the width asked for"
     );
     assert!(
-        lines[13].contains("alpha")
+        lines[13].starts_with("  🬋🬋🬋  alpha  ")
             && lines[13].contains("last 0.02")
             && lines[13].contains("50 points"),
         "{}",
@@ -434,12 +458,43 @@ fn plot_draws_charts_in_text() {
             .count(),
         2
     );
+    let legend = legend_lines(&both);
     assert_eq!(
-        both.matches('●').count(),
+        legend.len(),
         3 + 1,
-        "train/loss has three runs, val/loss one"
+        "train/loss has three runs, val/loss one:\n{both}"
     );
     assert!(both.contains("1 nan/inf"), "{both}");
+    // Without colour each run has its own marker, in the legend and on its
+    // line; a chart of one run needs none.
+    for (line, swatch) in legend.iter().zip(["🬋●🬋", "🬋■🬋", "🬋▲🬋", "🬋🬋🬋"])
+    {
+        assert!(line.trim_start().starts_with(swatch), "{line}");
+    }
+    let chart: String = both.lines().take_while(|l| !l.contains(" point")).collect();
+    assert!(chart.contains('●') && chart.contains('■'), "{both}");
+    // The columns of the legend line up.
+    let column = |line: &str, word: &str| {
+        line.chars().count() - line.split(word).last().unwrap().chars().count()
+    };
+    for word in ["last ", "min ", "max "] {
+        assert_eq!(column(legend[0], word), column(legend[1], word), "{both}");
+    }
+    let coloured = fixture
+        .run(&[
+            "--color",
+            "always",
+            "plot",
+            "alpha",
+            "beta",
+            "-m",
+            "train/loss",
+        ])
+        .ok();
+    assert!(
+        !coloured.contains('●') && !coloured.contains('■'),
+        "{coloured}"
+    );
 
     let options = fixture
         .run(&[
@@ -464,11 +519,7 @@ fn plot_draws_charts_in_text() {
     assert!(capped.contains("2 more metrics not drawn"), "{capped}");
     // Naming the same run twice does not draw it twice.
     assert_eq!(
-        fixture
-            .run(&["plot", "alpha", "@2", "-m", "val/loss"])
-            .ok()
-            .matches('●')
-            .count(),
+        legend_lines(&fixture.run(&["plot", "alpha", "@2", "-m", "val/loss"]).ok()).len(),
         1
     );
 
@@ -481,6 +532,133 @@ fn plot_draws_charts_in_text() {
     fixture
         .run(&["plot", "--system"])
         .fails_with("no system samples");
+}
+
+#[test]
+fn the_style_changes_the_drawing_and_nothing_else() {
+    let fixture = Fixture::new("style");
+    fixture.populate();
+    let plot = |style: &str| {
+        fixture
+            .run(&[
+                "plot",
+                "alpha",
+                "beta",
+                "-m",
+                "train/loss",
+                "--width",
+                "80",
+                "--style",
+                style,
+            ])
+            .ok()
+    };
+    let line = plot("line");
+    assert!(line.contains("─╮") && line.contains("╰─"), "{line}");
+    assert!(!has_sextants(&line) && !has_braille(&line), "{line}");
+    assert!(
+        line.contains("─●─  alpha") && line.contains("─■─  beta"),
+        "{line}"
+    );
+    // Same shape and same numbers in every style.
+    let numbers = |text: &str| -> Vec<String> {
+        legend_lines(text)
+            .iter()
+            .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    for style in ["blocks", "braille", "ascii"] {
+        let other = plot(style);
+        assert_eq!(other.lines().count(), line.lines().count(), "{style}");
+        assert_eq!(numbers(&other), numbers(&line), "{style}");
+        assert!(
+            other.lines().all(|l| l.chars().count() <= 80),
+            "{style}:\n{other}"
+        );
+    }
+    assert!(has_sextants(&plot("blocks")) && !has_braille(&plot("blocks")));
+    assert!(has_braille(&plot("braille")) && !has_sextants(&plot("braille")));
+    let ascii = plot("ascii");
+    assert!(ascii.is_ascii(), "{ascii}");
+    assert!(
+        ascii.contains("-*-  alpha") && ascii.contains("-o-  beta"),
+        "{ascii}"
+    );
+    assert!(ascii.contains("++--") && ascii.contains(" +"), "{ascii}");
+
+    // The ASCII style holds for every command, not only for charts.
+    for args in [
+        vec!["ls"],
+        vec!["show", "alpha"],
+        vec!["compare", "alpha", "beta", "gamma"],
+        vec!["weights", "alpha"],
+        vec!["weights", "alpha", "--history"],
+        vec!["events", "alpha"],
+        vec!["artifacts", "alpha"],
+        vec!["history", "alpha"],
+        vec!["plot", "alpha", "--smooth", "0.9", "--log", "-x", "time"],
+    ] {
+        let mut styled = vec!["--style", "ascii"];
+        styled.extend(&args);
+        let out = fixture.run(&styled).ok();
+        let odd: String = out.chars().filter(|c| !c.is_ascii()).collect();
+        assert!(odd.is_empty(), "{args:?} prints {odd:?}:\n{out}");
+        assert!(!out.trim().is_empty(), "{args:?}");
+    }
+    // The trend and distribution columns are still there, in ASCII.
+    let show = fixture.run(&["--style", "ascii", "show", "alpha"]).ok();
+    let trend = show
+        .lines()
+        .find(|l| l.trim_start().starts_with("train/loss"))
+        .unwrap();
+    assert!(trend.ends_with('_') && trend.contains("'"), "{trend}");
+    let unicode = fixture.run(&["show", "alpha"]).ok();
+    assert!(unicode.contains('▁') && unicode.contains('█'), "{unicode}");
+    let weights = fixture.run(&["--style", "ascii", "weights", "alpha"]).ok();
+    assert!(
+        weights.contains('#') && weights.contains("alpha | step"),
+        "{weights}"
+    );
+
+    // The environment sets the default; the flag beats the environment.
+    let with_env = |pairs: &[(&str, &str)], args: &[&str]| {
+        let mut command = fixture.command(args);
+        for (name, value) in pairs {
+            command.env(name, value);
+        }
+        finish(command)
+    };
+    let quick = ["plot", "alpha", "-m", "train/loss"];
+    assert!(
+        with_env(&[("OUNCE_STYLE", "ascii")], &quick)
+            .ok()
+            .is_ascii()
+    );
+    assert!(has_braille(
+        &with_env(&[("OUNCE_STYLE", "BRAILLE")], &quick).ok()
+    ));
+    let flag_wins = with_env(
+        &[("OUNCE_STYLE", "ascii")],
+        &["plot", "alpha", "-m", "train/loss", "--style", "line"],
+    )
+    .ok();
+    assert!(flag_wins.contains('╰'), "{flag_wins}");
+    with_env(&[("OUNCE_STYLE", "crayon")], &quick)
+        .fails_with("OUNCE_STYLE must be blocks, line, braille or ascii");
+    // Nothing set: blocks.
+    assert!(has_sextants(&fixture.run(&quick).ok()));
+    // A terminal that says it cannot show more than ASCII gets ASCII.
+    assert!(with_env(&[("LANG", "C")], &quick).ok().is_ascii());
+    assert!(with_env(&[("LC_ALL", "POSIX")], &quick).ok().is_ascii());
+    assert!(with_env(&[("TERM", "linux")], &quick).ok().is_ascii());
+    assert!(has_sextants(&with_env(&[("LANG", "C.UTF-8")], &quick).ok()));
+    // And macOS's own terminal, which has no font for the blocks, braille.
+    assert!(has_braille(
+        &with_env(&[("TERM_PROGRAM", "Apple_Terminal")], &quick).ok()
+    ));
+    fixture
+        .run(&["plot", "--style", "crayon"])
+        .fails_with("invalid value 'crayon'");
 }
 
 #[test]

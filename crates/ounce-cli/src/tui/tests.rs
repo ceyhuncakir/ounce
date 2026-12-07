@@ -12,6 +12,7 @@ use serde_json::json;
 use super::app::{App, Focus, Tab};
 use super::view::render_to_text;
 use crate::cli::RunFilter;
+use crate::glyphs::Look;
 
 struct Fixture {
     dir: PathBuf,
@@ -117,8 +118,19 @@ fn screen(app: &mut App) -> String {
     render_to_text(app, 140, 40)
 }
 
+/// Whether a chart was drawn: the ticks of a vertical axis appear nowhere
+/// else on the screen.
+fn has_chart(text: &str) -> bool {
+    text.contains('┤')
+}
+
 fn has_braille(text: &str) -> bool {
     text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+}
+
+fn has_sextants(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{1fb00}'..='\u{1fb3b}').contains(&c))
 }
 
 #[test]
@@ -157,7 +169,7 @@ fn moving_and_pinning_puts_several_runs_on_one_chart() {
     press(&mut app, KeyCode::Down);
     assert_eq!(app.current().unwrap().meta.name, "beta");
     let text = screen(&mut app);
-    assert!(text.contains("grad_norm") && has_braille(&text), "{text}");
+    assert!(text.contains("grad_norm") && has_chart(&text), "{text}");
     assert!(text.contains("2 metrics"), "{text}");
 
     press(&mut app, KeyCode::Char(' '));
@@ -560,7 +572,112 @@ fn help_quit_and_small_windows() {
         !narrow.contains("Runs (3)") && narrow.contains("1 Charts"),
         "{narrow}"
     );
-    assert!(has_braille(&narrow));
+    assert!(has_chart(&narrow));
+}
+
+#[test]
+fn the_style_key_redraws_everything_in_the_next_style() {
+    let fixture = Fixture::new("style");
+    fixture.populate();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+
+    // Blocks: solid curves, rounded frames.
+    assert_eq!(app.look, Look::Blocks);
+    let text = screen(&mut app);
+    assert!(text.starts_with(" ounce "), "{text}");
+    assert!(has_chart(&text) && has_sextants(&text), "{text}");
+    assert!(
+        text.contains("╭ Runs (3) ─") && text.contains('╰'),
+        "{text}"
+    );
+    assert!(!has_braille(&text), "{text}");
+
+    // Line: one stroke per run.
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.look, Look::Line);
+    let text = screen(&mut app);
+    assert!(has_chart(&text) && text.contains("─╮") && text.contains("╰─"));
+    assert!(!has_braille(&text) && !has_sextants(&text), "{text}");
+
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.look, Look::Braille);
+    let text = screen(&mut app);
+    assert!(has_chart(&text) && has_braille(&text), "{text}");
+    assert!(!has_sextants(&text), "{text}");
+
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.look, Look::Ascii);
+    let text = screen(&mut app);
+    assert!(text.is_ascii(), "{text}");
+    // Still a chart with an axis, a frame, and the run list's marks.
+    assert!(text.contains("0.0 +") && text.contains("++---"), "{text}");
+    assert!(
+        text.contains(". Runs (3) -") && text.contains("'----"),
+        "{text}"
+    );
+    assert!(
+        text.contains("v alpha") && text.contains("x gamma"),
+        "{text}"
+    );
+
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.look, Look::Blocks);
+}
+
+#[test]
+fn the_ascii_style_never_leaves_ascii() {
+    let fixture = Fixture::new("ascii");
+    fixture.populate();
+    let live = fixture.start("delta");
+    live.log([("loss", 0.5)]);
+    live.flush().unwrap();
+    let mut app = fixture.app();
+    app.look = Look::Ascii;
+    let check = |app: &mut App, what: &str| {
+        for (width, height) in [(140, 40), (100, 30), (60, 20)] {
+            let text = render_to_text(app, width, height);
+            let odd: String = text.chars().filter(|c| !c.is_ascii()).collect();
+            assert!(
+                odd.is_empty(),
+                "{what} at {width}x{height} draws {odd:?}:\n{text}"
+            );
+        }
+    };
+    // The run that is still going, then every tab of the fullest run.
+    check(&mut app, "live run");
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+    check(&mut app, "two runs");
+    press(&mut app, KeyCode::Char('c'));
+    for tab in '1'..='6' {
+        press(&mut app, KeyCode::Char(tab));
+        check(&mut app, &format!("tab {tab}"));
+        press(&mut app, KeyCode::Right);
+        check(&mut app, &format!("tab {tab} focused"));
+        press(&mut app, KeyCode::Left);
+    }
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Right);
+    for key in ['s', 'y', 'x', 'z'] {
+        press(&mut app, KeyCode::Char(key));
+        check(&mut app, &format!("after {key}"));
+    }
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "lo");
+    check(&mut app, "typing a filter");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('?'));
+    check(&mut app, "help");
+    let help = screen(&mut app);
+    assert!(
+        help.contains("j k  arrows") && help.contains("* v x ! #"),
+        "{help}"
+    );
+    live.finish().unwrap();
 }
 
 #[test]

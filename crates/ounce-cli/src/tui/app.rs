@@ -10,6 +10,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cli::RunFilter;
 use crate::commands::filter_runs;
+use crate::glyphs::Look;
 use crate::series;
 
 /// Smoothing weights that `s` cycles through.
@@ -168,6 +169,8 @@ pub(crate) struct App {
     pub tab: Tab,
     pub focus: Focus,
     pub smooth: usize,
+    /// What everything is drawn with; `d` moves to the next style.
+    pub look: Look,
     pub log_y: bool,
     pub x_time: bool,
     pub metric_filter: String,
@@ -204,6 +207,7 @@ impl App {
             tab: Tab::Charts,
             focus: Focus::Runs,
             smooth: 0,
+            look: Look::default(),
             log_y: false,
             x_time: false,
             metric_filter: String::new(),
@@ -452,6 +456,7 @@ impl App {
             KeyCode::Char('s') => self.smooth = (self.smooth + 1) % SMOOTHING.len(),
             KeyCode::Char('y') => self.log_y = !self.log_y,
             KeyCode::Char('x') => self.x_time = !self.x_time,
+            KeyCode::Char('d') => self.look = self.look.next(),
             KeyCode::Char('c') => self.pinned.clear(),
             KeyCode::Char('/') => {
                 self.input = Some(match (self.focus, self.tab) {

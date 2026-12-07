@@ -204,15 +204,16 @@ pub fn value(v: &Value) -> String {
     }
 }
 
-/// A shape such as `64×3×3`, or `scalar` for none.
-pub fn shape(dims: &[u64]) -> String {
+/// A shape such as `64×3×3`, or `scalar` for none. `times` goes between
+/// the dimensions.
+pub fn shape(dims: &[u64], times: char) -> String {
     if dims.is_empty() {
         return "scalar".to_owned();
     }
     dims.iter()
         .map(u64::to_string)
         .collect::<Vec<_>>()
-        .join("×")
+        .join(&times.to_string())
 }
 
 #[cfg(test)]
@@ -319,7 +320,8 @@ mod tests {
         assert_eq!(value(&json!(true)), "true");
         assert_eq!(value(&json!([64, 64])), "[64,64]");
         assert_eq!(value(&json!(null)), "-");
-        assert_eq!(shape(&[64, 3, 3]), "64×3×3");
-        assert_eq!(shape(&[]), "scalar");
+        assert_eq!(shape(&[64, 3, 3], '×'), "64×3×3");
+        assert_eq!(shape(&[64, 3, 3], 'x'), "64x3x3");
+        assert_eq!(shape(&[], '×'), "scalar");
     }
 }

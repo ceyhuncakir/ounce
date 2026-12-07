@@ -12,7 +12,7 @@ use crate::Ctx;
 use crate::cli::{Agg, CompareArgs, LsArgs};
 use crate::fmt;
 use crate::series;
-use crate::style::{Align, Cell, Column, Paint, Table, truncate};
+use crate::style::{Align, Cell, Column, Paint, Table};
 
 fn split_keys(keys: &[String]) -> Vec<&str> {
     keys.iter()
@@ -187,6 +187,7 @@ pub(crate) fn run_json(run: &RunInfo, now: f64) -> Value {
 }
 
 pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
+    let glyphs = ctx.glyphs();
     let store = ctx.store()?;
     let all = store.runs()?;
     let total = all.len();
@@ -228,7 +229,7 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         Column::new(
             "NAME",
             Align::Left,
-            cells(&|r| Cell::new(truncate(&r.meta.name, 28))),
+            cells(&|r| Cell::new(glyphs.truncate(&r.meta.name, 28))),
         ),
     ];
     // The project is only worth a column when the listed runs differ in it.
@@ -236,7 +237,7 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         columns.push(Column::new(
             "PROJECT",
             Align::Left,
-            cells(&|r| Cell::new(truncate(&r.meta.project, 20))),
+            cells(&|r| Cell::new(glyphs.truncate(&r.meta.project, 20))),
         ));
     }
     columns.push(Column::new(
@@ -268,7 +269,7 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
             key,
             Align::Right,
             cells(&|r| match config_value(r, key) {
-                Some(v) => Cell::new(truncate(&fmt::value(&v), 24)),
+                Some(v) => Cell::new(glyphs.truncate(&fmt::value(&v), 24)),
                 None => Cell::painted("-", Paint::DIM),
             }),
         ));
@@ -330,7 +331,7 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         let column = Column::new(
             "TAGS",
             Align::Left,
-            cells(&|r| Cell::painted(truncate(&r.meta.tags.join(","), 24), Paint::CYAN)),
+            cells(&|r| Cell::painted(glyphs.truncate(&r.meta.tags.join(","), 24), Paint::CYAN)),
         );
         if used + column.width() <= ctx.width {
             columns.push(column);
@@ -362,12 +363,13 @@ pub fn ls(ctx: &mut Ctx<'_>, args: &LsArgs) -> Result<()> {
         ));
     }
     if !notes.is_empty() {
-        writeln!(ctx.out, "{}", ctx.style.dim(&notes.join(" · ")))?;
+        writeln!(ctx.out, "{}", ctx.style.dim(&notes.join(glyphs.sep)))?;
     }
     Ok(())
 }
 
 pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
+    let glyphs = ctx.glyphs();
     let store = ctx.store()?;
     let all = store.runs()?;
     let runs: Vec<RunInfo> = if args.runs.is_empty() {
@@ -391,7 +393,7 @@ pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
 
     let mut table = Table::new().column("", Align::Left);
     for run in &runs {
-        table.add_column(truncate(&run.meta.name, 24), Align::Right);
+        table.add_column(glyphs.truncate(&run.meta.name, 24), Align::Right);
     }
     let row = |label: &str, paint: Paint, values: Vec<Cell>| -> Vec<Cell> {
         let mut cells = vec![Cell::painted(label, paint)];
@@ -473,7 +475,7 @@ pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
                 configs
                     .iter()
                     .map(|c| match c.get(*key) {
-                        Some(v) => Cell::painted(truncate(&fmt::value(v), 24), paint),
+                        Some(v) => Cell::painted(glyphs.truncate(&fmt::value(v), 24), paint),
                         None => Cell::painted("-", Paint::DIM),
                     })
                     .collect(),
@@ -524,7 +526,7 @@ pub fn compare(ctx: &mut Ctx<'_>, args: &CompareArgs) -> Result<()> {
                 key,
                 Paint::DIM,
                 each(&|r| match r.meta.summary.get(key) {
-                    Some(v) => Cell::new(truncate(&fmt::value(v), 24)),
+                    Some(v) => Cell::new(glyphs.truncate(&fmt::value(v), 24)),
                     None => Cell::painted("-", Paint::DIM),
                 }),
             ));

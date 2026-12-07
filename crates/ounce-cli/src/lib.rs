@@ -8,6 +8,7 @@ pub mod chart;
 pub mod cli;
 mod commands;
 pub mod fmt;
+pub mod glyphs;
 pub mod series;
 pub mod style;
 mod tui;
@@ -20,12 +21,15 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::cli::{Cli, ColorWhen, Command};
+use crate::glyphs::{Glyphs, Look};
 use crate::style::Style;
 
 /// Where a command writes and how it should format what it writes.
 pub struct Ctx<'a> {
     pub out: &'a mut dyn Write,
     pub style: Style,
+    /// What charts, and everything else, are drawn with.
+    pub look: Look,
     /// Terminal width in columns.
     pub width: usize,
     /// The current time, fixed for the duration of one command.
@@ -34,6 +38,17 @@ pub struct Ctx<'a> {
     pub dir: Option<PathBuf>,
     /// Whether a person is there to answer a question.
     pub interactive: bool,
+}
+
+impl Ctx<'_> {
+    pub fn glyphs(&self) -> &'static Glyphs {
+        self.look.glyphs()
+    }
+
+    /// Cut text to at most `max` cells.
+    pub fn truncate(&self, text: &str, max: usize) -> String {
+        self.glyphs().truncate(text, max)
+    }
 }
 
 /// Run one command. Output goes to `ctx.out`; the dashboard, which needs the
@@ -108,10 +123,21 @@ where
                 && std::env::var("TERM").map_or(true, |term| term != "dumb")
         }
     };
+    let look = match cli.style {
+        Some(look) => look,
+        None => match Look::detect(|name| std::env::var(name).ok()) {
+            Ok(look) => look,
+            Err(message) => {
+                eprintln!("ounce: {message}");
+                return 2;
+            }
+        },
+    };
     let mut out = io::BufWriter::new(stdout.lock());
     let mut ctx = Ctx {
         out: &mut out,
         style: Style { color },
+        look,
         width: terminal_width(is_terminal),
         now: ounce::now(),
         dir: cli.dir.clone(),
@@ -130,13 +156,16 @@ where
     }
 }
 
-/// Run a command with captured output, for tests and embedding.
+/// Run a command with captured output, for tests and embedding. The
+/// environment is not consulted: the style is the default one unless
+/// `--style` says otherwise.
 pub fn run_captured(args: &[&str], width: usize, color: bool) -> Result<String> {
     let cli = Cli::try_parse_from(args)?;
     let mut out: Vec<u8> = Vec::new();
     let mut ctx = Ctx {
         out: &mut out,
         style: Style { color },
+        look: cli.style.unwrap_or_default(),
         width,
         now: ounce::now(),
         dir: cli.dir.clone(),

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::glyphs::Look;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ounce",
@@ -25,6 +27,10 @@ pub struct Cli {
     /// When to use colour
     #[arg(long, global = true, value_enum, default_value_t = ColorWhen::Auto, value_name = "WHEN")]
     pub color: ColorWhen,
+
+    /// What charts are drawn with [default: $OUNCE_STYLE, else blocks]
+    #[arg(long, global = true, value_enum, value_name = "STYLE")]
+    pub style: Option<Look>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -404,6 +410,9 @@ mod tests {
             vec!["ounce", "--dir", "/tmp/x", "--color", "never", "ls"],
             vec!["ounce", "ls", "--dir", "/tmp/x"],
             vec!["ounce", "completions", "zsh"],
+            vec!["ounce", "--style", "ascii", "plot"],
+            vec!["ounce", "plot", "--style", "braille"],
+            vec!["ounce", "ui", "--style", "line"],
         ] {
             Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
@@ -419,6 +428,7 @@ mod tests {
             vec!["ounce", "history", "--csv", "--follow"],
             vec!["ounce", "ls", "--agg", "median"],
             vec!["ounce", "plot", "--smooth", "lots"],
+            vec!["ounce", "plot", "--style", "crayon"],
         ] {
             assert!(
                 Cli::try_parse_from(&args).is_err(),

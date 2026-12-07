@@ -96,8 +96,19 @@ def test_the_command_is_installed_with_the_package(start, store):
     table = cli(store, "ls")
     assert table.returncode == 0 and "visible" in table.stdout and "0.05" in table.stdout
     assert listed(store)[0]["config"] == {"lr": 0.5}
-    plot = cli(store, "plot", "-m", "loss", "--width", "60")
-    assert plot.returncode == 0 and any("⠀" < c <= "⣿" for c in plot.stdout)
+    # A chart in each drawing style: the same picture from different characters.
+    plots = {
+        style: cli(store, "plot", "-m", "loss", "--width", "60", "--style", style)
+        for style in ("blocks", "line", "braille", "ascii")
+    }
+    assert all(plot.returncode == 0 for plot in plots.values())
+    assert len({len(plot.stdout.splitlines()) for plot in plots.values()}) == 1
+    assert any("\U0001fb00" <= c <= "\U0001fb3b" for c in plots["blocks"].stdout)
+    assert "╰" in plots["line"].stdout and "─" in plots["line"].stdout
+    assert any("⠀" < c <= "⣿" for c in plots["braille"].stdout)
+    assert plots["ascii"].stdout.isascii() and "'" in plots["ascii"].stdout
+    for plot in plots.values():
+        assert "last 0.05" in plot.stdout and "20 points" in plot.stdout
     csv = cli(store, "history", "--csv").stdout.splitlines()
     assert csv[0] == "step,time,loss" and len(csv) == 21
     assert float(csv[3].split(",")[2]) == 1 / 3

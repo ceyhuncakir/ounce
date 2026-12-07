@@ -75,10 +75,16 @@ def series(run_dir: Path, name: str) -> list:
 
 def cli(store: Path, *args: str) -> subprocess.CompletedProcess:
     """Run the ounce command as installed with the package."""
+    import os
+
+    # A style or store set in the developer's shell must not leak in.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")}
     return subprocess.run(
         [sys.executable, "-m", "ounce", "--dir", str(store), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env=env,
         timeout=60,
     )
 
