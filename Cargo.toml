@@ -6,7 +6,7 @@ members = ["crates/ounce", "crates/ounce-cli", "crates/ounce-py"]
 default-members = ["crates/ounce", "crates/ounce-cli"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -63,8 +63,8 @@ struct_excessive_bools = "allow"
 format_push_string = "allow"
 
 [workspace.dependencies]
-ounce = { path = "crates/ounce", version = "0.1.1" }
-ounce-cli = { path = "crates/ounce-cli", version = "0.1.1" }
+ounce = { path = "crates/ounce", version = "0.1.2" }
+ounce-cli = { path = "crates/ounce-cli", version = "0.1.2" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: values must read back bit-for-bit as they were logged.
 serde_json = { version = "1", features = ["float_roundtrip"] }
