@@ -8,7 +8,7 @@ Experiment tracking for machine learning that lives entirely in your terminal.
 
 You log metrics, events, weights and checkpoints from Python (or Rust). ounce writes them to plain files in a `.ounce` directory next to your code, along with what the program printed and the exact state of its code. The `ounce` command lists, compares and plots your runs, and `ounce ui` is a live dashboard. There is no server, no account, no browser and no background process.
 
-It is written in Rust. Logging costs well under a microsecond per call, the wheel is 1.5 MB, and the command line starts in about a millisecond.
+It is written in Rust. Logging costs well under a microsecond per call, a wheel is about 1.6 MB (3 MB on macOS, where it holds two architectures), and the command line starts in about a millisecond.
 
 ![The ounce dashboard: three runs compared on five charts](docs/img/dashboard.png)
 
@@ -419,7 +419,10 @@ Logging hands values to a background thread through a bounded queue. If you log 
 - Scalars, events, tensor statistics, console output and files. No images, audio or tables.
 - No sweeps or hyperparameter search. ounce records what you run.
 - One process writes a run. Other processes read.
-- Developed and tested on Linux. macOS should work and is untested. Windows is untested and lacks the process-liveness check, so crash detection there relies on the heartbeat alone.
+- Linux is where ounce is developed, and where every commit runs all the tests. Before a release, each wheel is tried on the platform it is for:
+  - Linux x86-64 and macOS: the whole Python test suite, against the wheel. The macOS wheel holds an Intel and an Apple silicon build, and only the one matching the Mac that built it is run.
+  - Linux arm64 (under emulation) and Windows: an end-to-end check that tracks a run, reads it back through the command line and stops a live run from outside.
+- Windows is the least proven. The test suite itself needs `fork` and Unix signals in places and does not run there. Recorded paths can come out in two spellings (git's `C:/…`, and a `\\?\` prefix on an artifact's source). There is no check that a run's process is still alive, so a crash is noticed through the heartbeat, after 30 seconds. `--remote` needs `rsync` and `ssh`.
 - A weight snapshot reads every parameter: about 0.4 seconds per 100 million parameters on this machine, plus the copy off the GPU. Keep `every` generous for large models.
 
 ## Development

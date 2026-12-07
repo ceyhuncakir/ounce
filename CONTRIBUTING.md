@@ -53,3 +53,5 @@ uv pip install --python .venv/bin/python torch transformers accelerate lightning
 3. Commit, then `git tag vX.Y.Z` and `git push origin main vX.Y.Z`.
 
 The tag starts the `release` workflow. It builds a wheel for each platform, tries every wheel on the platform it is for, and attaches them to a GitHub release whose notes are that section of the changelog. `gh workflow run release` does all of that except the release, as a rehearsal.
+
+GitHub's macOS runners are sometimes all taken, and a job that has waited 15 minutes for one is dropped, which fails the run. Nothing is wrong with the build then: `gh run rerun <run id> --failed` later picks it up where it stopped.
