@@ -56,13 +56,10 @@ The tag starts the `release` workflow. It builds a wheel for each platform, trie
 
 ### Publishing to PyPI
 
-Off by default. To turn it on, once:
+Every version tag uploads the wheels and the source distribution to PyPI as [ounce-ml](https://pypi.org/project/ounce-ml/). Two things make that so, and a fork that wants its own package needs both:
 
-1. Make the repository public; the package page links to it.
-2. On pypi.org, under *Your account → Publishing*, add a pending publisher: project `ounce-ml`, owner `ceyhuncakir`, repository `ounce`, workflow `release.yml`, no environment. PyPI then trusts this workflow, and no token is stored anywhere.
-3. `gh variable set PUBLISH_TO_PYPI --body true`
-
-From then on every version tag uploads the wheels and the source distribution, and `pip install ounce-ml` finds them. The README built into the package has its links made absolute first (`scripts/absolute_links.py`), because PyPI shows it away from the repository.
+- On pypi.org, under *Publishing*, the project names this repository's `release.yml` as a trusted publisher. PyPI then takes the workflow's word for who it is, and no token is stored anywhere.
+- The repository variable `PUBLISH_TO_PYPI` is `true`. Without it the `pypi` job is skipped. The README built into the package has its links made absolute first (`scripts/absolute_links.py`), because PyPI shows it away from the repository.
 
 ### Publishing to crates.io
 

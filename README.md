@@ -2,6 +2,8 @@
 
 [![ci](https://github.com/ceyhuncakir/ounce/actions/workflows/ci.yml/badge.svg)](https://github.com/ceyhuncakir/ounce/actions/workflows/ci.yml)
 [![release](https://github.com/ceyhuncakir/ounce/actions/workflows/release.yml/badge.svg)](https://github.com/ceyhuncakir/ounce/releases)
+[![PyPI](https://img.shields.io/pypi/v/ounce-ml)](https://pypi.org/project/ounce-ml/)
+[![crates.io](https://img.shields.io/crates/v/ounce-cli)](https://crates.io/crates/ounce-cli)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Experiment tracking for machine learning that lives entirely in your terminal.
@@ -14,25 +16,21 @@ It is written in Rust. Logging costs well under a microsecond per call, a wheel 
 
 ## Install
 
-**A prebuilt wheel.** Every [release](https://github.com/ceyhuncakir/ounce/releases) carries wheels for Linux (x86-64 and arm64), macOS (Intel and Apple silicon) and Windows (x86-64). Download the one for your platform and install the file into the Python environment you train in:
-
 ```sh
-pip install ./ounce_ml-0.1.0-cp39-abi3-*.whl
+pip install ounce-ml
 ```
 
-One wheel serves every Python from 3.9 up, has no dependencies, and brings the `ounce` command with it.
+That is all for Python. The wheel has no dependencies, serves every Python from 3.9 up, and brings the `ounce` command with it. There are wheels for Linux (x86-64 and arm64), macOS (Intel and Apple silicon) and Windows (x86-64); anywhere else pip builds from source, which needs a Rust toolchain, 1.95 or newer. The distribution is called `ounce-ml` because the name `ounce` on PyPI belongs to someone else. You still `import ounce`.
 
-**From source.** With a Rust toolchain, 1.95 or newer ([rustup](https://rustup.rs) installs one):
+The command alone, as a native binary that needs no Python:
 
 ```sh
-# The Python package, and with it the `ounce` command.
-pip install git+https://github.com/ceyhuncakir/ounce
-
-# Optional: the command alone as a native binary, usable outside any environment.
-cargo install --git https://github.com/ceyhuncakir/ounce ounce-cli
+cargo install ounce-cli
 ```
 
-The Python distribution is called `ounce-ml`, because the name `ounce` on PyPI belongs to someone else. You still `import ounce`. It is not on PyPI yet, so `pip install ounce-ml` on its own will not find it.
+For tracking from a Rust program, the library is the `ounce` crate: `cargo add ounce`.
+
+The same wheels are attached to every [release](https://github.com/ceyhuncakir/ounce/releases), with their checksums.
 
 ## Track a run
 
