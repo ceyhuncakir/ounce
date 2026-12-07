@@ -2,7 +2,7 @@
 
 Experiment tracking for machine learning that lives entirely in your terminal.
 
-You log metrics, events, weights and checkpoints from Python (or Rust). ounce writes them to plain files in a `.ounce` directory next to your code. The `ounce` command lists, compares and plots your runs, and `ounce ui` is a live dashboard. There is no server, no account, no browser and no background process.
+You log metrics, events, weights and checkpoints from Python (or Rust). ounce writes them to plain files in a `.ounce` directory next to your code, along with what the program printed and the exact state of its code. The `ounce` command lists, compares and plots your runs, and `ounce ui` is a live dashboard. There is no server, no account, no browser and no background process.
 
 It is written in Rust. Logging costs well under a microsecond per call, the wheel is 1.5 MB, and the command line starts in about a millisecond.
 
@@ -29,11 +29,13 @@ The Python distribution is called `ounce-ml`, because the name `ounce` on PyPI b
 ```python
 import ounce
 
-run = ounce.init(project="mnist", config={"lr": 1e-3, "batch_size": 64})
+run = ounce.init(project="mnist", config={"lr": 1e-3, "batch_size": 64}, total_steps=1000)
 
 for step in range(1000):
     loss, acc = train_step()
     run.log({"train/loss": loss, "train/acc": acc})
+    if run.should_stop():        # someone ran `ounce stop`
+        break
 
 run.event("training done", epochs=10)
 run.log_artifact("model.pt", name="model", aliases=["best"])
@@ -43,6 +45,18 @@ run.finish()
 That prints one line when the run starts and one when it ends, and writes everything under `./.ounce`.
 
 `examples/quickstart.py` needs nothing but ounce. `examples/train_torch.py` trains a small PyTorch classifier on generated data and uses every feature.
+
+With Hugging Face or Lightning there is nothing to write in the training loop at all:
+
+```python
+from ounce.integrations.transformers import OunceCallback
+trainer = Trainer(model, args, ..., callbacks=[OunceCallback(project="sentiment")])
+
+from ounce.integrations.lightning import OunceCallback, OunceLogger
+trainer = Trainer(logger=OunceLogger(project="mnist"), callbacks=[OunceCallback()])
+```
+
+Both record what the framework logs and its hyperparameters, say how many steps are planned, and end training when `ounce stop` asks. Both join a run you already started with `ounce.init` instead of making a second one.
 
 ## Look at it
 
@@ -134,19 +148,123 @@ ounce picks `ascii` by itself when the locale is not UTF-8 or on the Linux conso
 
 Vertical axes are labelled with round numbers that sit exactly on their rows, the same number of rows apart. Where a column of a `line` or `ascii` chart stands for many points, the stroke runs through their mean and a dotted whisker reaches out to any that lie far from it. Without colour (when piped, or with `--color never`), each run gets a marker on its line and in the legend instead.
 
+### While a run is going
+
+```console
+$ ounce ls
+ID        NAME      STATE    STARTED   RUNTIME  STEP  DONE  LEFT   loss
+a0gapl5f  baseline  running  just now     3.2s   732   36%  5.0s  0.255
+
+$ ounce logs -n 3
+step 0: loss 2.300
+step 250: loss 1.085
+step 500: loss 0.512
+
+$ ounce stop baseline -m "enough for today" --wait
+asked baseline (a0gapl5f) to stop
+baseline stopped at step 977
+```
+
+`DONE` and `LEFT` appear for runs that said how many steps they mean to take (`total_steps`). The time left comes from how fast the run has been going over the last minute or so.
+
+`ounce logs` is what the program printed, standard error included; `-f` follows it. A progress bar that redraws itself is kept in its final state rather than a thousand times over. An uncaught exception leaves its traceback there.
+
+`ounce stop` kills nothing. It leaves a request that `run.should_stop()` reports within a second or two, so the program can save a checkpoint and leave its loop. A run that ends in good order after being told is recorded as `stopped`.
+
+### Getting a run back
+
+```console
+$ ounce reproduce baseline
+# How to get back to what baseline (a0gapl5f) ran, started 2026-12-07 14:26:35 on gpu-box
+
+cd /home/me/work/mnist
+git checkout 55f4ac2e70857f956f02f1ad9c77d056e1bac6b3  # was on main
+git apply /home/me/work/mnist/.ounce/runs/a0gapl5f/code.diff  # the uncommitted changes of the time
+pip install -r /home/me/work/mnist/.ounce/runs/a0gapl5f/requirements.txt  # 59 packages, for Python 3.13.13
+python train.py
+```
+
+Every run records its commit, its uncommitted changes as a patch, the installed packages with their versions, the working directory and the command line. `ounce reproduce` turns that into a script, and says at the end what it could not bring back: files git was not tracking, or code that was not in a repository at all. `--diff` and `--packages` print the patch and the package list on their own.
+
+### Many runs at once
+
+```console
+$ ounce ls --across seed
+lr    optimizer  RUNS  STATE                  acc              loss
+0.01  adam          3  finished   0.9592 ±0.04272  0.08169 ±0.08543
+0.03  adam          3  finished   0.9448 ±0.01618   0.1105 ±0.03237
+0.1   sgd           3  finished    0.946 ±0.02527    0.108 ±0.05053
+0.3   sgd           3  finished  0.9455 ±0.004967  0.1091 ±0.009935
+mean ±spread of the last value across each group's runs
+
+$ ounce plot --group-by optimizer -m loss --to 150 --style ascii
+loss  mean of each group, and the range its runs span, from the start to 150
+  |_:
+2 +:'._::
+  |  ::'*._:::
+  |      ::'-.___:::
+  |          ::'--o____:::::
+  |             :::::'--.____:::::::
+1 +                 ::::::::'*._______:::::::::
+  |                      : :::::::::'--o-.________*::::::::::
+  |                            : :::::::::::::'------.______o_______:::::::::::::
+  |                                        :::::::::::::::::::'--------*--.______o______
+  |                                                     :: ::::: :::::::::::::::::::::::
+  ++---------------------------+---------------------------+---------------------------+
+   0                          50                          100                        150
+  -*-  optimizer=adam   last 0.3093 +-0.1268   min  0.303   max 2.089   6 runs
+  -o-  optimizer=sgd    last  0.2764 +-0.101   min 0.2418   max 2.082   6 runs
+
+$ ounce plot -m loss -x lr --log-x --style ascii
+loss  last value of each run against lr
+0.20 +
+     |*
+0.15 +                          *                            *
+     |                          *                            *                         *
+0.10 +                                                                                 2
+     |                          *
+0.05 +*                                                      *
+     |*
+0.00 +
+     ++----------------+--------------------+----------------+---------------+----------
+    0.01             0.02                 0.05              0.1             0.2
+   *   all runs   lowest 0.01596 at 0.01   highest 0.1783 at 0.01   12 runs
+  lowest: lr0.01-s1 | highest: lr0.01-s2
+```
+
+One run says little when the seed alone moves the result. `--across seed` puts together the runs that differ in nothing but their seed; `--group-by lr,optimizer` groups by the config keys you name. `ounce ls` then shows the mean and the spread of each metric per group, and `ounce plot` draws each group's mean with the range of its runs around it (a haze in colour; dotted in above).
+
+`-x` chooses what a plot is drawn against: `step`, `time`, another metric (`-x epoch`), or a config key. A config key gives one point per run, its last value against that setting, on a number line (`--log-x` for learning rates) or by name when the setting is not a number. Runs that land on the same spot show as their count. `--from` and `--to` show a stretch of the axis.
+
+### Runs on another machine
+
+```console
+$ ounce --remote gpu-box:work/mnist ls
+$ ounce --remote gpu-box:work/mnist ui
+$ ounce --remote gpu-box:work/mnist stop baseline
+```
+
+With `--remote host:path` (or `OUNCE_REMOTE`), any command reads the store in that directory on that machine. Nothing needs to be installed or running there except `rsync` and `ssh`: ounce copies the store over, a little at a time since the files only ever grow, and reads the copy. The dashboard keeps the copy fresh in the background and says how fresh it is; `logs -f` and friends follow along.
+
+The copy cannot know what happened after its last sync, so its runs are judged as of then, and commands that would change it (`tag`, `rm`, ...) are refused. The one thing sent the other way is a stop request. `ounce sync host:path` makes or updates the copy on its own, and `--artifacts` brings the artifact contents too.
+
 ### Commands
 
 | Command | What it does |
 | --- | --- |
-| `ounce ls` | List runs, newest first. `-p PROJECT`, `-s STATUS`, `-t TAG` filter; `--sort METRIC` makes a leaderboard; `-m` and `-c` choose metric and config columns; `--json` for scripts. |
-| `ounce show [RUN]` | One run in full: metadata, config, a digest and sparkline of every metric, artifacts, recent events. |
-| `ounce plot [RUNS...] -m PATTERN` | Line charts, one line per run. `--smooth 0.9`, `--log`, `-x time`, `--system` for CPU, memory and GPU load, `--style` for how they are drawn. |
+| `ounce ls` | List runs, newest first. `-p PROJECT`, `-s STATUS`, `-t TAG` filter; `--sort METRIC` makes a leaderboard; `-m` and `-c` choose metric and config columns; `--group-by KEYS` and `--across KEYS` give a row per group; `--json` for scripts. |
+| `ounce show [RUN]` | One run in full: metadata, progress, config, a digest and sparkline of every metric, artifacts, recent events and output. |
+| `ounce plot [RUNS...] -m PATTERN` | Line charts, one line per run. `--smooth 0.9`, `--log`, `-x time` (or a metric, or a config key), `--from`/`--to`, `--group-by`/`--across`, `-p`/`-t` for every run of a project or tag, `--system` for CPU, memory and GPU load, `--style` for how they are drawn. |
 | `ounce compare [RUNS...]` | Config differences and results side by side. |
 | `ounce history [RUN]` | The logged values. `-f` follows a live run; `--csv` exports one row per step; `--json` prints one object per record. |
 | `ounce events [RUN]` | The run's events. `-f` follows, `--level warn` filters. |
+| `ounce logs [RUN]` | What the program printed. `-f` follows, `--stderr` or `--stdout` picks one stream, `-t` adds the time. |
+| `ounce stop RUN...` | Ask running runs to stop at their next `should_stop()`. `--wait` waits for it. |
+| `ounce reproduce [RUN]` | The commands that bring back the code, packages and command line of a run. |
 | `ounce weights [RUN]` | Weight and gradient statistics per tensor. `--history` shows every snapshot. |
 | `ounce artifacts [RUN]`, `ounce get NAME[:VERSION]` | List artifact versions; copy one out, verifying its hash. |
 | `ounce ui` | The live dashboard. |
+| `ounce sync HOST:PATH` | Copy, or bring up to date, a store from another machine. `--watch` keeps at it. |
 | `ounce tag`, `note`, `rename`, `rm`, `gc`, `path`, `completions` | Housekeeping. |
 
 A RUN is `latest`, `@N` (the N-th newest), an id, a name, or a unique prefix of either. Commands that take one run default to the latest. Metric patterns are exact names, words (`loss` finds `train/loss` and `val/loss`) or globs (`val/*`).
@@ -160,9 +278,12 @@ Output is coloured at a terminal and plain when piped. `ounce history --csv | ..
 | `↑` `↓` `j` `k` | Move in the focused pane |
 | `←` `→` `h` `l` | Switch between the run list and the view |
 | `space` | Pin a run. Pinned runs share the charts, each in its own colour |
-| `tab`, `1`–`6` | Charts, Overview, Events, System, Weights, Artifacts |
+| `tab`, `1`–`7` | Charts, Overview, Events, Output, System, Weights, Artifacts |
 | `enter` | Zoom the selected chart |
+| `←` `→`, with shift for bigger steps | In a zoomed chart: move a cursor along it. The legend shows each run's value there |
+| `+` `-` `0` | In a zoomed chart: show half as much of the horizontal axis around the cursor, twice as much, all of it |
 | `s` `y` `x` | Smoothing, log scale, time axis |
+| `X` | Draw the charts against something else: a metric, or a config key for one point per listed run |
 | `d` | Next drawing style: blocks, line, braille, ascii |
 | `/` | Filter the focused pane (runs by name, tag or state; metrics by name) |
 | `?` `q` | Help, quit |
@@ -178,7 +299,11 @@ run = ounce.init(
     config=args,              # dict, argparse.Namespace, dataclass, or any object
     tags=["adam"], notes="first attempt",
     dir=None,                 # default: $OUNCE_DIR, the nearest .ounce above, or ./.ounce
+    total_steps=10_000,       # optional: gives progress and time remaining
     system_interval=10,       # seconds between CPU/memory/GPU samples; 0 = off
+    console=True,             # keep what the program prints ($OUNCE_CONSOLE=0 turns it off)
+    capture_git=True,         # commit, branch, and uncommitted changes as a patch
+    packages=True,            # installed packages and versions
 )
 ```
 
@@ -192,6 +317,10 @@ run = ounce.init(
 
 **Artifacts.** `run.log_artifact(path, name="model", aliases=["best"])` stores a file or a directory as a new version. Contents are stored once per distinct file, by SHA-256, so a version survives its source being overwritten. `copy=False` records only the path and hash. Fetch with `ounce get model:best`.
 
+**Output.** Everything the program prints while the run is open is kept, by standing in for `sys.stdout` and `sys.stderr`; the terminal sees exactly what it would have seen. What is written by C code or by subprocesses straight to the file descriptors is not caught, and neither is a `logging` handler that took hold of the stream before `ounce.init`.
+
+**Progress and stopping.** `run.total_steps` can be set or corrected at any time. `run.should_stop()` is true once someone ran `ounce stop` on the run, and `run.stop_reason` says why; calling it every step costs nothing.
+
 **Lifecycle.** `run.finish()` ends the run; so does the end of a `with ounce.init(...) as run:` block, or the end of the script. How a run ends is recorded:
 
 | What happened | Status |
@@ -199,6 +328,7 @@ run = ounce.init(
 | `finish()`, end of script, `sys.exit()` | `finished` |
 | An uncaught exception, or `finish("failed", reason)` | `failed`, with the error |
 | Ctrl-C | `interrupted` |
+| Ended normally after `should_stop()` said yes | `stopped` |
 | `kill -9`, out-of-memory kill, power loss, `os._exit()` | `crashed` |
 
 A crashed run is never rewritten. Readers notice that a run marked running has no live process (or, from another machine, no heartbeat for 30 seconds) and report it as crashed. Whatever was logged up to half a second before the crash is on disk.
@@ -216,15 +346,19 @@ A crashed run is never rewritten. Readers notice that a run marked running has n
 ```rust
 let run = ounce::init("mnist")
     .config(serde_json::json!({"lr": 1e-3}))
+    .total_steps(1000)
     .start()?;
 for step in 0..1000 {
     run.log([("train/loss", loss), ("train/acc", acc)]);
+    if run.should_stop() {
+        break;
+    }
 }
 run.event(ounce::Level::Info, "training done");
 run.finish()?;
 ```
 
-`cargo run -p ounce --example demo` records a few simulated runs to look at. Reading is `ounce::Store::find(None)?.runs()?`.
+`cargo run -p ounce --example demo` records a few simulated runs to look at. Reading is `ounce::Store::find(None)?.runs()?`. A Rust program's own output is not captured for it; hand lines over with `run.write_output(false, text)` if you want them in `ounce logs`.
 
 ## How it stores things
 
@@ -238,6 +372,9 @@ run.finish()?;
     events.jsonl     events
     tensors.jsonl    weight and gradient statistics
     artifacts.jsonl  artifact versions
+    output.jsonl     what the program printed
+    code.diff        uncommitted changes when the run started
+    requirements.txt installed packages
   objects/<aa>/<sha256>   artifact contents
 ```
 
@@ -264,8 +401,8 @@ Logging hands values to a background thread through a bounded queue. If you log 
 
 ## Limits
 
-- One machine at a time. A store on a shared filesystem can be read from anywhere, but there is no syncing between stores.
-- Scalars, events, tensor statistics and files. No images, audio or tables, and no capture of console output.
+- Runs are written on one machine and can be read from others (`--remote`), over ssh. There is no merging of stores and no server to push to. Machines are assumed to agree on the time to within a few seconds.
+- Scalars, events, tensor statistics, console output and files. No images, audio or tables.
 - No sweeps or hyperparameter search. ounce records what you run.
 - One process writes a run. Other processes read.
 - Developed and tested on Linux. macOS should work and is untested. Windows is untested and lacks the process-liveness check, so crash detection there relies on the heartbeat alone.
@@ -277,12 +414,14 @@ Logging hands values to a background thread through a bounded queue. If you log 
 scripts/check.sh      # format, lint, Rust tests, build the extension, Python tests
 ```
 
+The tests of the framework hooks train tiny models with the real frameworks, and are skipped where those are missing: `uv pip install --python .venv/bin/python torch transformers accelerate lightning` to run them too.
+
 | Path | Contents |
 | --- | --- |
 | `crates/ounce` | The library: store format, writer, reader |
 | `crates/ounce-cli` | The command line and dashboard |
 | `crates/ounce-py` | The Python extension (PyO3) |
-| `python/ounce` | The Python API on top of the extension |
+| `python/ounce` | The Python API on top of the extension, and `integrations/` for Hugging Face and Lightning |
 | `tests` | Python tests; Rust tests sit next to the code they test |
 
 ## License

@@ -28,6 +28,7 @@ class Run:
         system_interval: float = 10.0,
         flush_interval: float = 0.5,
         total_steps: Optional[int] = None,
+        code_dir: Optional[str | PathLike[str]] = None,
     ) -> "Run": ...
     @property
     def id(self) -> str: ...

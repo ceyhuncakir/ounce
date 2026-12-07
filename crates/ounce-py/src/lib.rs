@@ -137,6 +137,7 @@ impl PyRun {
         system_interval = 10.0,
         flush_interval = 0.5,
         total_steps = None,
+        code_dir = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn start(
@@ -156,6 +157,7 @@ impl PyRun {
         system_interval: f64,
         flush_interval: f64,
         total_steps: Option<u64>,
+        code_dir: Option<PathBuf>,
     ) -> PyResult<PyRun> {
         let config = json_object(config, "config")?;
         let env = json_object(env, "env")?;
@@ -203,6 +205,9 @@ impl PyRun {
         }
         if let Some(steps) = total_steps {
             init = init.total_steps(steps);
+        }
+        if let Some(dir) = code_dir {
+            init = init.code_dir(dir);
         }
         for (key, value) in env {
             init = init.env(key, value);

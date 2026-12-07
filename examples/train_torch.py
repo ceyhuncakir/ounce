@@ -66,6 +66,9 @@ def main() -> None:
     else:
         optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, momentum=0.9)
     steps_per_epoch = math.ceil(len(train_x) / args.batch_size)
+    # Saying how many steps there will be lets `ounce ls` and the dashboard
+    # show how far along the run is and how long it has left.
+    run.total_steps = args.epochs * steps_per_epoch
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=args.lr, total_steps=args.epochs * steps_per_epoch)
     loss_fn = nn.CrossEntropyLoss()
 
@@ -108,6 +111,8 @@ def main() -> None:
         # Same step as the last training batch, so the curves line up.
         run.log({"val/loss": val_loss, "val/acc": val_acc, "epoch": epoch}, step=step - 1)
         run.event(f"epoch {epoch} done", val_acc=round(val_acc, 4))
+        # What is printed is kept with the run: `ounce logs` shows it again.
+        print(f"epoch {epoch}: val loss {val_loss:.4f}, val acc {val_acc:.3f}")
 
         if not math.isfinite(val_loss):
             run.event("validation loss is not finite, stopping", level="error")
@@ -117,6 +122,11 @@ def main() -> None:
             best = val_acc
             torch.save(model.state_dict(), checkpoint)
             run.log_artifact(checkpoint, name="model", kind="model", aliases=["best"], metadata={"val_acc": val_acc})
+        # `ounce stop` from another terminal ends training here, after a
+        # whole epoch and with the best checkpoint saved.
+        if run.should_stop():
+            print(f"asked to stop: {run.stop_reason or 'no reason given'}")
+            break
 
     run.summary.update(best_val_acc=best, parameters=sum(p.numel() for p in model.parameters()))
     run.finish()

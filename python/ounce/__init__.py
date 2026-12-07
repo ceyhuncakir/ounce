@@ -926,6 +926,10 @@ def init(
     if resume is True and id is None:
         raise ValueError("resume=True needs id=...: the run to continue, or to create if it does not exist")
     program = os.path.basename(sys.executable or "python")
+    # A script started from another directory: its code is where it lives,
+    # not where it was started from.
+    script = sys.argv[0] if sys.argv and sys.argv[0] else ""
+    code_dir = os.path.dirname(os.path.abspath(script)) if os.path.isfile(script) else None
     raw = _ounce.Run.start(
         project=project or os.environ.get("OUNCE_PROJECT") or None,
         name=name,
@@ -942,6 +946,7 @@ def init(
         system_interval=float(system_interval),
         flush_interval=float(flush_interval),
         total_steps=total_steps,
+        code_dir=code_dir,
     )
     run = Run(raw, values, quiet)
     run._total_steps = total_steps

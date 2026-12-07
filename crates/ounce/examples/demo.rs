@@ -91,6 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "model": {"layers": [784, 128, 10], "activation": "relu"},
             }))
             .tag(plan.optimizer)
+            .total_steps(plan.steps)
             // The demo is over in a blink; sample the system quickly so it
             // has something to show.
             .system_interval(Some(Duration::from_millis(100)));
@@ -153,6 +154,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let val_loss = loss * 1.08 + 0.01;
                 let val_acc = (1.0 - val_loss / 2.4).clamp(0.0, 1.0);
                 run.log_at(step, [("val/loss", val_loss), ("val/acc", val_acc)]);
+                // A Rust program hands over what it prints itself; the
+                // Python package does this for everything printed.
+                run.write_output(
+                    false,
+                    format!(
+                        "epoch {}: val loss {val_loss:.4}, val acc {val_acc:.3}\n",
+                        step / 150
+                    ),
+                );
                 run.event_with(
                     Level::Info,
                     format!("epoch {} done", step / 150),

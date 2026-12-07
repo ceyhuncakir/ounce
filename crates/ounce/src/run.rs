@@ -169,6 +169,7 @@ pub struct Init {
     notes: Option<String>,
     command: Option<Vec<String>>,
     cwd: Option<PathBuf>,
+    code_dir: Option<PathBuf>,
     env: Map<String, Value>,
     capture_git: bool,
     total_steps: Option<u64>,
@@ -202,6 +203,7 @@ impl Init {
             notes: None,
             command: None,
             cwd: None,
+            code_dir: None,
             env: Map::new(),
             capture_git: true,
             total_steps: None,
@@ -291,6 +293,14 @@ impl Init {
     /// recorded. Defaults to the current directory.
     pub fn working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Where the program's own code lives, when that may not be the working
+    /// directory: a script started from somewhere else. Its git state is
+    /// recorded when the working directory is not in a repository.
+    pub fn code_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.code_dir = Some(dir.into());
         self
     }
 
@@ -494,8 +504,11 @@ impl Init {
         let capture = self.capture_git.then(|| {
             let tx = tx.clone();
             let dir = dir.clone();
+            let code_dir = self.code_dir.clone();
             thread::spawn(move || {
-                if let Some(git) = git_info(&cwd, &dir) {
+                let found = git_info(&cwd, &dir)
+                    .or_else(|| code_dir.and_then(|code| git_info(&code, &dir)));
+                if let Some(git) = found {
                     let _ = tx.send(Msg::Meta(Box::new(move |m| m.git = Some(git))));
                 }
             })

@@ -436,6 +436,28 @@ def test_reproduce_brings_back_code_packages_and_command(tmp_path):
     assert f"ounce-ml=={ounce.__version__}" in packages
 
 
+def test_a_script_started_from_elsewhere_still_records_its_code(tmp_path):
+    repo = tmp_path / "project"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / "train.py").write_text(TRAIN.replace("LR", "0.1"))
+    git(repo, "add", "train.py")
+    git(repo, "commit", "-q", "-m", "first")
+    commit = git(repo, "rev-parse", "HEAD").strip()
+    elsewhere = tmp_path / "scratch"
+    elsewhere.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OUNCE_")}
+    ran = subprocess.run([sys.executable, str(repo / "train.py")], cwd=elsewhere, env=env,
+                         capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+    (run_dir,) = (elsewhere / ".ounce" / "runs").iterdir()
+    meta = read_meta(run_dir)
+    assert meta["cwd"] == str(elsewhere)
+    assert meta["git"]["commit"] == commit and meta["git"]["root"] == str(repo)
+    script = cli(elsewhere / ".ounce", "reproduce").stdout
+    assert f"git checkout {commit}" in script and f"cd {elsewhere}  " in script, script
+
+
 def test_reproduce_says_what_it_cannot_bring_back(start, store):
     run = start(name="bare")  # no git, no packages
     run.finish()
