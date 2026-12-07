@@ -1107,17 +1107,25 @@ fn progress_and_time_left_follow_from_the_total() {
     assert_eq!(info.progress(), Some(0.0));
     assert_eq!(info.eta_at(ounce::now()), None, "no speed yet");
 
-    // A hundred steps at about a hundred a second.
+    // A hundred steps, at most a hundred a second. How long a sleep really
+    // takes is up to the machine (a busy one, or a virtual one, takes its
+    // time), so the speed is checked against what the clock here saw.
+    let began = std::time::Instant::now();
     for _ in 0..100 {
         run.log([("loss", 1.0)]);
         std::thread::sleep(Duration::from_millis(10));
     }
+    let real = 100.0 / began.elapsed().as_secs_f64();
+    let plausible = real * 0.7..=(real * 1.4).min(110.0);
     run.flush().unwrap();
     let info = store.resolve("timed").unwrap();
     let now = ounce::now();
     assert_eq!(info.progress(), Some(0.25));
     let rate = info.rate_at(now).unwrap();
-    assert!((40.0..=110.0).contains(&rate), "{rate} steps/s");
+    assert!(
+        plausible.contains(&rate),
+        "{rate} steps/s recorded, {real} measured"
+    );
     let eta = info.eta_at(now).unwrap();
     assert!(
         (300.0 / rate - 1.0..=300.0 / rate).contains(&eta),
@@ -1125,7 +1133,7 @@ fn progress_and_time_left_follow_from_the_total() {
     );
     // Time that passes without a step counts against the estimate.
     assert!(info.eta_at(now + 1.0).unwrap() < eta);
-    assert_eq!(info.eta_at(now + 20.0), Some(0.0));
+    assert_eq!(info.eta_at(now + 300.0 / rate + 1.0), Some(0.0));
 
     // The total can be corrected while running.
     run.set_total_steps(200);
@@ -1138,7 +1146,10 @@ fn progress_and_time_left_follow_from_the_total() {
     let info = store.resolve("timed").unwrap();
     assert_eq!(info.eta_at(ounce::now()), None);
     let overall = info.rate_at(ounce::now()).unwrap();
-    assert!((40.0..=110.0).contains(&overall), "{overall} steps/s");
+    assert!(
+        plausible.contains(&overall),
+        "{overall} steps/s recorded, {real} measured"
+    );
     // Logging past the total does not make it more than done.
     let over = scratch
         .init("p")

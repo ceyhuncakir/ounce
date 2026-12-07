@@ -34,7 +34,8 @@ step "documentation"
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p ounce -p ounce-cli -j "$jobs"
 
 step "Rust tests"
-cargo test -p ounce -p ounce-cli -j "$jobs"
+# All of them, even after one fails: a second failure is worth knowing about.
+cargo test -p ounce -p ounce-cli -j "$jobs" --no-fail-fast
 
 step "Python extension"
 VIRTUAL_ENV="$PWD/.venv" PATH="$PWD/.venv/bin:$PATH" maturin develop --release --uv -j "$jobs"
