@@ -1173,3 +1173,836 @@ fn no_size_or_state_makes_drawing_panic() {
         press(&mut app, KeyCode::Left);
     }
 }
+
+/// What is in the main pane, without the list of runs beside it: a line of
+/// the screen has a part of each.
+fn main_pane(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            line.split_once("\u{2502}\u{2502}")
+                .map_or(line, |(_, main)| main)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_chart_of_ones_own_is_put_together_kept_and_changed() {
+    let fixture = Fixture::new("custom");
+    fixture.populate();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::End);
+    assert_eq!(app.current().unwrap().meta.name, "alpha");
+    assert!(screen(&mut app).contains(" 2 metrics"));
+
+    // The form: what kind of chart, of which metrics, against what.
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.builder.is_some());
+    let text = screen(&mut app);
+    for part in [
+        " Add a chart ",
+        "kind      [lines]  1 of 7, arrows change it",
+        "one or more metrics as curves",
+        "metrics   none yet",
+        "against   step",
+        "scale     [linear]  log",
+        "the chart appears here",
+        "enter keep it",
+    ] {
+        assert!(text.contains(part), "{part:?} is missing:\n{text}");
+    }
+    // Kept as it is, it would be a chart of nothing: said, and the cursor
+    // put where the answer goes.
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(
+        app.builder.is_some() && text.contains("choose a metric"),
+        "{text}"
+    );
+    // Every metric that any listed run has, not only the run on the charts.
+    for metric in ["[ ] acc", "[ ] grad_norm", "[ ] loss"] {
+        assert!(text.contains(metric), "{metric}:\n{text}");
+    }
+    // Marked with the space bar; the chart beside the form follows.
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    let text = screen(&mut app);
+    assert!(
+        text.contains("[x] acc") && text.contains("> [x] loss") && text.contains("2 of 3 marked"),
+        "{text}"
+    );
+    assert!(
+        text.contains("acc, loss  acc 0.9833 loss 0.03333"),
+        "the chart as it stands, with each metric's last value:\n{text}"
+    );
+    // Typing narrows a list, and esc widens it again before it leaves.
+    type_text(&mut app, "gr");
+    let text = screen(&mut app);
+    assert!(
+        text.contains("/gr") && text.contains("> [ ] grad_norm"),
+        "{text}"
+    );
+    assert!(!text.contains("[x] acc"), "{text}");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.builder.is_some(), "esc first clears what was typed");
+    assert!(screen(&mut app).contains("[x] acc"));
+    // A name of one's own for it.
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    assert!(screen(&mut app).contains("title     "));
+    type_text(&mut app, "bothh");
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Enter);
+
+    // It is on the board, first, with the cursor on it.
+    assert!(app.builder.is_none());
+    assert_eq!(app.board.charts.len(), 1);
+    assert_eq!((app.focus, app.panel), (Focus::Main, 0));
+    let text = screen(&mut app);
+    assert!(text.contains(" 1 of your own, 2 metrics"), "{text}");
+    assert!(text.contains(" both  acc 0.9833 loss 0.03333"), "{text}");
+    assert!(
+        text.contains("e change") && text.contains("D remove") && text.contains("a add chart"),
+        "{text}"
+    );
+    // And in the store, for the next time and the next person.
+    let kept = fs::read_to_string(fixture.dir.join("store/charts.json")).unwrap();
+    assert!(
+        kept.contains("\"both\"") && kept.contains("\"lines\""),
+        "{kept}"
+    );
+    let mut again = fixture.app();
+    assert_eq!(again.board.charts, app.board.charts);
+    assert!(screen(&mut again).contains(" both "));
+
+    // With several runs on the charts each keeps its colour, and the
+    // metrics are told apart by a mark, on the curve and in the legend.
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Right);
+    let text = screen(&mut app);
+    assert!(text.contains(" both  ● acc ■ loss"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(app.zoom);
+    for (mark, rest) in [
+        ('●', "alpha  acc  last 0.9833"),
+        ('■', "alpha  loss  last 0.03333"),
+        ('■', "beta  loss  last 0.075"),
+    ] {
+        let found = text
+            .lines()
+            .any(|line| line.contains(rest) && line.contains(mark));
+        assert!(found, "{mark} {rest}:\n{text}");
+    }
+    assert!(
+        !text.contains("beta  acc"),
+        "beta never logged acc:\n{text}"
+    );
+    // A cursor reads every curve off, as on any chart.
+    press(&mut app, KeyCode::Left);
+    assert!(app.pointer.is_some());
+    assert!(screen(&mut app).contains("at step 59"));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.zoom);
+
+    // Its scale is its own: `y` on it leaves the other charts alone.
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.board.charts[0].log && !app.log_y);
+    assert!(fixture.app().board.charts[0].log, "and it is kept");
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.panel, 1);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.log_y && !app.board.charts[0].log);
+    press(&mut app, KeyCode::Char('y'));
+    // The charts drawn for every metric are not the user's to change.
+    for key in ['e', 'D', '<', '>'] {
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.builder.is_none() && app.board.charts.len() == 1);
+        assert!(screen(&mut app).contains("a adds one of your own"), "{key}");
+    }
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.panel, 0);
+
+    // Changed in the same form, which opens as the chart is.
+    press(&mut app, KeyCode::Char('e'));
+    let text = screen(&mut app);
+    assert!(
+        text.contains(" Change a chart ") && text.contains("acc, loss"),
+        "{text}"
+    );
+    assert!(text.contains("title     both"), "{text}");
+    // Bars have one metric: the first that was marked stays.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("[bars]  3 of 7") && text.contains("metric    acc"),
+        "{text}"
+    );
+    assert!(text.contains("a bar for each run"), "{text}");
+    assert!(
+        text.contains("value     [last]  min   max   mean"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("against"),
+        "bars are not drawn against anything:\n{text}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.board.charts.len(), 1, "changed, not added");
+    assert_eq!(app.board.charts[0].metrics, ["acc"]);
+
+    // A second one, and their order.
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.board.charts.len(), 2);
+    assert_eq!(app.panel, 1, "the cursor is on the new one");
+    assert_eq!(app.board.charts[1].metrics, ["grad_norm"]);
+    press(&mut app, KeyCode::Char('<'));
+    assert_eq!(app.panel, 0);
+    assert_eq!(app.board.charts[0].metrics, ["grad_norm"]);
+    press(&mut app, KeyCode::Char('<'));
+    assert_eq!(app.panel, 0, "it is the first already");
+    press(&mut app, KeyCode::Char('>'));
+    assert_eq!(app.panel, 1);
+    assert_eq!(app.board.charts[1].metrics, ["grad_norm"]);
+    assert_eq!(
+        fixture.app().board.charts,
+        app.board.charts,
+        "the order is kept too"
+    );
+
+    // The filter finds them by name and by metric, like the others.
+    press(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "both");
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(
+        text.contains(" both ") && !text.contains("grad_norm"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Char('>'));
+    assert!(screen(&mut app).contains("clear the filter"));
+    press(&mut app, KeyCode::Esc);
+
+    // Removed, and put back by the key the footer names.
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Char('D'));
+    assert_eq!(app.board.charts.len(), 1);
+    let text = screen(&mut app);
+    assert!(text.contains("removed \"both\": u puts it back"), "{text}");
+    assert_eq!(fixture.app().board.charts.len(), 1);
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(app.board.charts.len(), 2);
+    assert_eq!(app.board.charts[0].title, "both");
+    assert_eq!(fixture.app().board.charts.len(), 2);
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(
+        app.board.charts.len(),
+        2,
+        "there is nothing more to put back"
+    );
+
+    // Leaving the form keeps nothing, and the keys are the dashboard's again.
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "q");
+    assert!(!app.quit, "in the form a letter is a letter");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.builder.is_none());
+    assert_eq!(app.board.charts.len(), 2);
+    // The other views have no charts to add to.
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.builder.is_none());
+}
+
+#[test]
+fn bars_and_points_put_the_runs_side_by_side() {
+    let fixture = Fixture::new("bars");
+    for (name, lr) in [("slow", 0.0001), ("mid", 0.01), ("fast", 1.0)] {
+        let run = ounce::init("proj")
+            .store(fixture.dir.join("store"))
+            .name(name)
+            .capture_git(false)
+            .system_interval(None)
+            .config(json!({"lr": lr, "optimizer": if lr > 0.5 { "sgd" } else { "adam" }}))
+            .start()
+            .unwrap();
+        for step in 0..40u64 {
+            run.log([
+                ("loss", lr + 1.0 / (step as f64 + 1.0)),
+                ("epoch", (step / 10) as f64),
+            ]);
+        }
+        run.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let broken = ounce::init("proj")
+        .store(fixture.dir.join("store"))
+        .name("broken")
+        .capture_git(false)
+        .system_interval(None)
+        .start()
+        .unwrap();
+    broken.log([("loss", f64::NAN)]);
+    broken.fail("diverged").unwrap();
+    let mut app = fixture.app();
+    let bar = |line: &str| line.chars().filter(|c| *c == '█').count();
+    // The row of a run in a chart of bars: its name, then its bar or "nan".
+    let row = |text: &str, name: &str| -> String {
+        text.lines()
+            .find(|line| line.contains(name) && (line.contains('█') || line.contains("nan")))
+            .unwrap_or_else(|| panic!("no row for {name}:\n{text}"))
+            .to_owned()
+    };
+
+    // Bars: one for each listed run, whichever are on the charts.
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Tab);
+    // Where one is to be chosen, it is the one the cursor is on.
+    assert!(screen(&mut app).contains("> epoch"));
+    press(&mut app, KeyCode::Down);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("> loss") && text.contains("2 to choose from"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains(" loss by run  last value of 4 runs"),
+        "{text}"
+    );
+    // Smallest first, each as long as its value is large, and what is not
+    // a number last and without a bar.
+    let rows: Vec<String> = ["slow ", "mid ", "fast ", "broken "]
+        .iter()
+        .map(|name| row(&text, name))
+        .collect();
+    let at = |row: &str| text.lines().position(|line| line == row).unwrap();
+    assert!(at(&rows[0]) < at(&rows[1]) && at(&rows[1]) < at(&rows[2]));
+    assert!(at(&rows[2]) < at(&rows[3]));
+    assert!(rows[0].contains("0.0251") && rows[1].contains("0.035") && rows[2].contains("1.025"));
+    assert!(
+        bar(&rows[0]) >= 1 && bar(&rows[0]) < bar(&rows[2]) / 10,
+        "{text}"
+    );
+    assert!(bar(&rows[3]) == 0 && rows[3].contains("nan"), "{text}");
+    // On a log scale the small ones can be told apart.
+    let linear = bar(&rows[1]) - bar(&rows[0]);
+    press(&mut app, KeyCode::Char('y'));
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains("last value of 4 runs, log scale"), "{text}");
+    assert!(
+        bar(&row(&text, "mid ")) - bar(&row(&text, "slow ")) > linear,
+        "{text}"
+    );
+    // Another value of each run.
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    // A run that never logged a number has no highest one, and no row.
+    assert!(text.contains("highest value of 3 runs"), "{text}");
+    assert!(
+        row(&text, "fast ")
+            .trim_end_matches(['│', ' '])
+            .ends_with(" 2"),
+        "the largest of fast's values is 2:\n{text}"
+    );
+
+    // Points against a setting: one for each run. The kinds go round.
+    press(&mut app, KeyCode::Char('a'));
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Left);
+    }
+    let text = screen(&mut app);
+    assert!(text.contains("[points]  5 of 7"), "{text}");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Tab);
+    let text = screen(&mut app);
+    for choice in [
+        "> lr (a setting)",
+        "optimizer (a setting)",
+        "epoch",
+        "4 to choose from",
+    ] {
+        assert!(text.contains(choice), "{choice}:\n{text}");
+    }
+    assert!(
+        text.contains("loss against lr  3 runs"),
+        "the chart beside it:\n{text}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.board.charts[1].against, "config:lr");
+    let text = screen(&mut app);
+    assert!(text.contains(" loss against lr  3 runs"), "{text}");
+    assert!(has_chart(&text));
+
+    // Points against another metric: each run's own, step by step.
+    press(&mut app, KeyCode::Char('a'));
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Right);
+    }
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "epo");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.board.charts[2].against, "metric:epoch");
+    assert_eq!(app.board.charts[2].name(), "loss against epoch");
+    assert!(screen(&mut app).contains(" loss against epoch "));
+
+    // A chart of a metric that no run has: it is there, and says what it
+    // lacks.
+    fs::write(
+        fixture.dir.join("store/charts.json"),
+        r#"{"charts": [
+            {"kind": "lines", "metrics": ["val/acc"], "against": "time"},
+            {"kind": "pie", "metrics": ["loss"]},
+            {"kind": "bars", "metrics": ["val/acc"]}
+        ]}"#,
+    )
+    .unwrap();
+    let mut app = fixture.app();
+    assert_eq!(app.board.charts.len(), 2);
+    let text = screen(&mut app);
+    assert!(
+        text.contains("no run on the charts has logged val/acc"),
+        "{text}"
+    );
+    assert!(text.contains("no run here has logged val/acc"), "{text}");
+    // A kind from a later version is not this build's to draw, or to drop.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Char('D'));
+    let kept = fs::read_to_string(fixture.dir.join("store/charts.json")).unwrap();
+    assert!(
+        kept.contains("\"pie\"") && !kept.contains("\"time\""),
+        "{kept}"
+    );
+
+    // A file that is not what ounce wrote does not stop the dashboard, and
+    // is set aside, not written over.
+    fs::write(fixture.dir.join("store/charts.json"), "not json").unwrap();
+    let mut app = fixture.app();
+    assert!(app.board.charts.is_empty());
+    assert!(screen(&mut app).contains("charts.json is not what ounce wrote"));
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(fixture.app().board.charts.len(), 1);
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("store/charts.json.unreadable")).unwrap(),
+        "not json"
+    );
+
+    // Where nothing was logged there is nothing to chart, and that is said.
+    let empty = Fixture::new("bars-empty");
+    empty.start("nothing").finish().unwrap();
+    let mut app = empty.app();
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.builder.is_some());
+    assert!(screen(&mut app).contains("no run here has logged a metric yet"));
+}
+
+#[test]
+fn the_form_and_the_charts_made_in_it_fit_every_window_and_style() {
+    let fixture = Fixture::new("custom-sizes");
+    fixture.populate();
+    fs::write(
+        fixture.dir.join("store/charts.json"),
+        r#"{"charts": [
+            {"kind": "lines", "metrics": ["loss", "acc", "grad_norm"], "title": "all of them"},
+            {"kind": "bars", "metrics": ["loss"], "value": "min", "log": true},
+            {"kind": "points", "metrics": ["loss"], "against": "config:lr"},
+            {"kind": "points", "metrics": ["loss"], "against": "metric:acc"},
+            {"kind": "lines", "metrics": ["loss"], "against": "time", "log": true},
+            {"kind": "bands", "metrics": ["loss"], "by": "lr"},
+            {"kind": "boxes", "metrics": ["loss"], "by": "lr", "log": true},
+            {"kind": "boxes", "metrics": ["acc"], "value": "mean"},
+            {"kind": "heatmap", "metrics": ["loss"], "against": "config:lr", "by": "model.depth"},
+            {"kind": "histogram", "metrics": ["loss"], "log": true}
+        ]}"#,
+    )
+    .unwrap();
+    let sizes: Vec<(u16, u16)> = [10, 16, 24, 40]
+        .into_iter()
+        .flat_map(|h| [20, 50, 80, 110, 140, 200].map(move |w| (w, h)))
+        .chain([(0, 0), (1, 1), (40, 10), (41, 11), (500, 3), (3, 300)])
+        .collect();
+    for look in [Look::Blocks, Look::Ascii] {
+        let mut app = fixture.app();
+        app.look = look;
+        assert_eq!(app.board.charts.len(), 10);
+        let check = |app: &mut App, what: &str| {
+            for &(width, height) in &sizes {
+                let text = render_to_text(app, width, height);
+                assert_eq!(text.lines().count(), height as usize, "{what}");
+                if look == Look::Ascii {
+                    let odd: String = text.chars().filter(|c| !c.is_ascii()).collect();
+                    assert!(
+                        odd.is_empty(),
+                        "{what} at {width}x{height} draws {odd:?}:\n{text}"
+                    );
+                }
+            }
+        };
+        // Each of the charts, in the grid and on its own, for one run and
+        // for several.
+        for pinned in [false, true] {
+            if pinned {
+                press(&mut app, KeyCode::Char(' '));
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Char(' '));
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Right);
+            assert_eq!((app.focus, app.panel), (Focus::Main, 0));
+            for chart in 0..10 {
+                assert_eq!(app.selected_mine(), Some(chart));
+                check(&mut app, &format!("chart {chart}"));
+                press(&mut app, KeyCode::Enter);
+                check(&mut app, &format!("chart {chart} zoomed"));
+                press(&mut app, KeyCode::Left);
+                press(&mut app, KeyCode::Char('+'));
+                check(&mut app, &format!("chart {chart} with a cursor"));
+                press(&mut app, KeyCode::Char('0'));
+                press(&mut app, KeyCode::Esc);
+                assert!(!app.zoom, "chart {chart}");
+                press(&mut app, KeyCode::Right);
+            }
+            press(&mut app, KeyCode::Home);
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.focus, Focus::Runs);
+        }
+        // The form, on every one of its lines, for every kind of chart.
+        press(&mut app, KeyCode::Right);
+        for kind in 0..7 {
+            press(&mut app, KeyCode::Char('a'));
+            for _ in 0..kind {
+                press(&mut app, KeyCode::Right);
+            }
+            for line in 0..7 {
+                check(&mut app, &format!("form of kind {kind}, line {line}"));
+                type_text(&mut app, "o");
+                check(
+                    &mut app,
+                    &format!("form of kind {kind}, line {line}, typed into"),
+                );
+                press(&mut app, KeyCode::Backspace);
+                press(&mut app, KeyCode::Char(' '));
+                press(&mut app, KeyCode::Tab);
+            }
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.builder.is_none());
+        }
+        press(&mut app, KeyCode::Char('?'));
+        check(&mut app, "help");
+        let help = screen(&mut app);
+        assert!(help.contains("add a chart of your own"), "{help}");
+    }
+}
+
+/// Twelve runs of a sweep: three learning rates, two batch sizes, two seeds.
+fn sweep(fixture: &Fixture) {
+    for (i, lr) in [0.001, 0.01, 0.1].into_iter().enumerate() {
+        for batch in [32, 64] {
+            for seed in [0, 1] {
+                let run = ounce::init("proj")
+                    .store(fixture.dir.join("store"))
+                    .name(format!("lr{lr}-b{batch}-s{seed}"))
+                    .capture_git(false)
+                    .system_interval(None)
+                    .config(json!({
+                        "lr": lr, "batch_size": batch, "seed": seed,
+                        "optimizer": if i == 2 { "sgd" } else { "adam" },
+                    }))
+                    .start()
+                    .unwrap();
+                let floor = lr * f64::from(batch) / 32.0 + f64::from(seed) * 0.02;
+                for step in 0..50u64 {
+                    let x = step as f64;
+                    run.log([
+                        ("loss", floor + 1.0 / (x + 1.0)),
+                        ("acc", 1.0 - floor - 0.5 / (x + 1.0)),
+                    ]);
+                }
+                run.finish().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
+    let fixture = Fixture::new("sweep");
+    sweep(&fixture);
+    let mut app = fixture.app();
+    assert_eq!(app.total_runs(), 12);
+    // The lines of the main pane that begin with `label`.
+    let line = |text: &str, label: &str| -> String {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("no line for {label:?}:\n{text}"))
+            .to_owned()
+    };
+
+    // A heatmap, put together in the form: a metric by two settings.
+    press(&mut app, KeyCode::Char('a'));
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Right);
+    }
+    let text = screen(&mut app);
+    assert!(
+        text.contains("[heatmap]  6 of 7") && text.contains("a metric by two settings"),
+        "{text}"
+    );
+    // Its two settings are two different ones from the start.
+    assert!(
+        text.contains("across    batch_size (a setting)") && text.contains("down      lr"),
+        "{text}"
+    );
+    assert!(text.contains("value     [last]"), "{text}");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    assert!(screen(&mut app).contains("> loss"));
+    // Set to the same setting twice, it cannot be kept, and says so.
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    assert!(screen(&mut app).contains("> lr (a setting)"));
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app);
+    assert!(
+        app.builder.is_some() && text.contains("two different settings"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Up);
+    assert!(screen(&mut app).contains("> batch_size"));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.builder.is_none());
+    assert_eq!(app.board.charts[0].against, "config:lr");
+    assert_eq!(app.board.charts[0].by, "batch_size");
+    assert_eq!(app.board.charts[0].name(), "loss by lr and batch_size");
+
+    // A cell for each pair: the mean of the runs that have it, here two
+    // seeds each, and a patch that is denser the larger the number.
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains(
+            " loss by lr and batch_size  last value, mean of the runs in a cell, 12 runs"
+        ),
+        "{text}"
+    );
+    let heading = line(&text, "batch_size");
+    let places: Vec<usize> = ["0.001", " 0.01", " 0.1"]
+        .iter()
+        .map(|column| {
+            heading
+                .find(column)
+                .unwrap_or_else(|| panic!("{column}: {heading}"))
+        })
+        .collect();
+    assert!(places[0] < places[1] && places[1] < places[2], "{heading}");
+    let (small, large) = (line(&text, "32 "), line(&text, "64 "));
+    for cell in ["░░ 0.031", "░░ 0.04", "▒▒ 0.13"] {
+        assert!(small.contains(cell), "{cell}: {small}");
+    }
+    for cell in ["░░ 0.032", "░░ 0.05", "██ 0.23"] {
+        assert!(large.contains(cell), "{cell}: {large}");
+    }
+    // On a log scale the small numbers are told apart.
+    press(&mut app, KeyCode::Char('y'));
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains("12 runs, log scale"), "{text}");
+    assert!(
+        line(&text, "32 ").contains("░░ 0.031") && line(&text, "64 ").contains("▒▒ 0.05"),
+        "{text}"
+    );
+    // A pair that no run has is an empty cell, not a nought.
+    let odd = ounce::init("proj")
+        .store(fixture.dir.join("store"))
+        .name("odd")
+        .capture_git(false)
+        .system_interval(None)
+        .config(json!({"lr": 0.5, "batch_size": 128}))
+        .start()
+        .unwrap();
+    odd.log([("loss", 0.4)]);
+    odd.finish().unwrap();
+    app.refresh_runs().unwrap();
+    let text = main_pane(&screen(&mut app));
+    assert!(line(&text, "batch_size").contains(" 0.5"), "{text}");
+    let newest = line(&text, "128 ");
+    assert!(
+        newest.contains(" 0.4") && newest.matches(" - ").count() == 3,
+        "{newest}"
+    );
+    Store::at(fixture.dir.join("store"))
+        .remove(odd.id())
+        .unwrap();
+
+    // The other kinds, as the file has them.
+    fs::write(
+        fixture.dir.join("store/charts.json"),
+        r#"{"charts": [
+            {"kind": "boxes", "metrics": ["loss"], "by": "lr"},
+            {"kind": "boxes", "metrics": ["loss"], "value": "max"},
+            {"kind": "bands", "metrics": ["loss"], "by": "optimizer"},
+            {"kind": "histogram", "metrics": ["loss"]}
+        ]}"#,
+    )
+    .unwrap();
+    let mut app = fixture.app();
+    assert_eq!(app.board.charts.len(), 4);
+    press(&mut app, KeyCode::Right);
+
+    // Boxes: for each value of the setting, from the lowest to the highest
+    // of its runs, with the box of the middle half and a mark at the median.
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains(" loss by lr  last value of 12 runs"),
+        "{text}"
+    );
+    for (value, median) in [
+        ("0.001 ", "0.0315 (4)"),
+        ("0.01 ", "0.045 (4)"),
+        ("0.1 ", "0.18 (4)"),
+    ] {
+        let row = line(&text, value);
+        assert!(row.contains(median), "{median}: {row}");
+        assert!(row.contains('█') && row.contains('│'), "{row}");
+    }
+    // The runs with the largest learning rate lie apart from the others.
+    let start = |row: &str| row.find(['│', '█', '─']).unwrap();
+    assert!(
+        start(&line(&text, "0.1 ")) > start(&line(&text, "0.01 ")) + 20,
+        "{text}"
+    );
+    let ends = line(&text, "0.021");
+    assert!(
+        ends.trim_end_matches(['│', ' ']).ends_with("0.24"),
+        "{ends}"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // Without a setting, one box for all of them.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains(" loss across runs  highest value of 12 runs"),
+        "{text}"
+    );
+    assert!(line(&text, "all runs").contains("(12)"), "{text}");
+    press(&mut app, KeyCode::Esc);
+
+    // Bands are of the runs on the charts: one, until more are pinned.
+    press(&mut app, KeyCode::Right);
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains(" loss, mean by optimizer  1 run "), "{text}");
+    press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.pinned.len(), 12);
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains(" loss, mean by optimizer  12 runs"), "{text}");
+    // Each group's mean, and the lowest and highest of its runs.
+    assert!(
+        text.contains("optimizer=adam  8 runs  last 0.03825  from 0.021 to 0.06"),
+        "{text}"
+    );
+    assert!(
+        text.contains("optimizer=sgd  4 runs  last 0.18  from 0.12 to 0.24"),
+        "{text}"
+    );
+    assert!(has_chart(&text));
+    // A cursor reads the mean and the range off where it stands.
+    press(&mut app, KeyCode::Left);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains("0.03825  from 0.021 to 0.06  at step 49"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+
+    // A histogram for each run on the charts, on one scale.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains(" loss, how often  600 values"), "{text}");
+    // Most of a loss's values are near where it ends, so the bars of a
+    // run that ends higher begin further along.
+    let begins = |name: &str| {
+        let row = line(&text, name);
+        row.find(['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']).unwrap()
+    };
+    assert!(
+        begins("lr0.1-b64-s1") > begins("lr0.001-b32-s0") + 5,
+        "{text}"
+    );
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('c'));
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains(" loss, how often  50 values"), "{text}");
+
+    // Pinning them all stops at what a screen can hold, and says so.
+    for extra in 0..13 {
+        let run = ounce::init("proj")
+            .store(fixture.dir.join("store"))
+            .name(format!("extra-{extra}"))
+            .capture_git(false)
+            .system_interval(None)
+            .start()
+            .unwrap();
+        run.log([("loss", 1.0)]);
+        run.finish().unwrap();
+    }
+    app.refresh_runs().unwrap();
+    assert_eq!(app.total_runs(), 25);
+    press(&mut app, KeyCode::Char('A'));
+    assert_eq!(app.pinned.len(), 24);
+    assert!(screen(&mut app).contains("pinned the first 24 of 25 listed runs"));
+
+    // A heatmap is of two settings: where the runs have one, it is said.
+    let one = Fixture::new("sweep-one");
+    let run = ounce::init("proj")
+        .store(one.dir.join("store"))
+        .name("only")
+        .capture_git(false)
+        .system_interval(None)
+        .config(json!({"lr": 0.1}))
+        .start()
+        .unwrap();
+    run.log([("loss", 1.0)]);
+    run.finish().unwrap();
+    let mut app = one.app();
+    press(&mut app, KeyCode::Char('a'));
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Right);
+    }
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.builder.is_some());
+    assert!(screen(&mut app).contains("these runs have fewer than two settings"));
+}

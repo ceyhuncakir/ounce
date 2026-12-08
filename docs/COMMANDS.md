@@ -40,6 +40,7 @@ Every command also takes `--dir` (which store), `--remote` (a store on another m
 | `↑` `↓` `j` `k` | Move in the focused pane |
 | `←` `→` `h` `l` | Switch between the run list and the view |
 | `space` | Pin a run. Pinned runs share the charts, each in its own colour |
+| `A` `c` | Pin every listed run, up to 24; unpin every run |
 | `tab`, `1`–`7` | Charts, Overview, Events, Output, System, Weights, Artifacts |
 | `enter` | Zoom the selected chart |
 | `←` `→`, with shift for bigger steps | In a zoomed chart: move a cursor along it. The legend shows each run's value there |
@@ -47,6 +48,9 @@ Every command also takes `--dir` (which store), `--remote` (a store on another m
 | `s` `y` `x` | Smoothing, log scale, time axis |
 | `X` | Draw the charts against something else: a metric, or a config key for one point per listed run |
 | `d` | Next drawing style: blocks, line, braille, ascii |
+| `a` | Add a chart of your own: lines, bands, bars, boxes, points, a heatmap or a histogram |
+| `e` `D` `u` | Change the selected chart of your own; remove it; put it back |
+| `<` `>` | Move the selected chart of your own |
 | `/` | Filter the focused pane (runs by name, tag or state; metrics by name) |
 | `?` `q` | Help, quit |
 
@@ -55,6 +59,28 @@ Every command also takes `--dir` (which store), `--remote` (a store on another m
 Zoomed into one chart, the arrows move a cursor along it and the legend reads off each run's value under it; `+` and `-` show less or more of the axis around the cursor.
 
 The dashboard re-reads only what was appended since its last look, so it can stay open next to a training run. A cursor resting on the newest run follows new runs as they start.
+
+### Charts of your own
+
+The dashboard draws one chart for every metric. `a` opens a form for the charts it cannot guess, with the chart drawn beside the form as you fill it in:
+
+| Kind | Shows | For |
+| --- | --- | --- |
+| `lines` | Any number of metrics on one chart, against the step, the time or another metric | `train/loss` and `val/loss` together |
+| `bands` | The runs on the charts taken together: their mean, with the range they span behind it. One band for each value of a setting, if you name one | Several seeds as one curve |
+| `bars` | One bar for each listed run: the last, lowest, highest or mean value of a metric | Which run did best |
+| `boxes` | How that value spreads over the listed runs, for each value of a setting: from the lowest to the highest, with a box around the middle half and a mark at the median | Whether one optimizer is better, or one seed was lucky |
+| `points` | A metric against a setting, one point per run; or against another metric | Loss against learning rate |
+| `heatmap` | That value by two settings: a cell for each pair of their values, holding the mean of the runs that have it | A sweep over learning rate and batch size at a glance |
+| `histogram` | How often a metric took each of its values, for each run on the charts, on one scale | The shape of a noisy metric |
+
+`bars`, `boxes` and `heatmap` are of every run in the list, so the filter (`/`) decides what they are of. `lines`, `bands` and `histogram` are of the runs on the charts: the pinned ones and the one under the cursor. `A` pins every listed run at once.
+
+In the form, `tab` moves between its lines, the arrow keys choose, `space` marks a metric, typing narrows a list, `enter` keeps the chart and `esc` leaves.
+
+Your charts come first in the Charts view. With one run on the charts, each metric of a `lines` chart has its own colour; with several, every run keeps its colour and the metrics are told apart by a mark on the curve. Zooming and the cursor work on them as on any chart, and `y` on one changes its own scale.
+
+They are kept in the store, in `charts.json`, so they are there the next time, for whoever opens that store.
 
 ## Drawing styles
 

@@ -10,6 +10,7 @@ use ounce::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::custom::{Board, Builder, Custom, Outcome};
 use crate::cli::RunFilter;
 use crate::commands::filter_runs;
 use crate::commands::plot::{XKind, resolve_x};
@@ -22,6 +23,10 @@ pub(crate) const SMOOTHING: [f64; 5] = [0.0, 0.6, 0.9, 0.97, 0.99];
 /// Runs whose data stays in memory although they are not on screen, so that
 /// moving back to them is instant.
 const KEEP_LOADED: usize = 6;
+
+/// How many runs `A` pins at most: each is read whole and drawn on every
+/// chart.
+const PIN_AT_ONCE: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -79,6 +84,15 @@ pub(crate) enum Input {
     Metrics,
     /// What the horizontal axis of the charts should be.
     XAxis,
+}
+
+/// One chart of the Charts and System views.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Panel {
+    /// One the user put together: its place among their charts.
+    Mine(usize),
+    /// The one drawn for every metric, by the metric's name.
+    Metric(String),
 }
 
 /// Everything recorded by one run, kept up to date by reading only what was
@@ -205,7 +219,13 @@ pub(crate) struct App {
     pub metric_filter: String,
     pub run_filter: String,
     pub input: Option<Input>,
-    /// Selected chart, as an index into the filtered metric names.
+    /// The charts the user put together, kept with the store.
+    pub board: Board,
+    /// The form a chart is being put together in, while it is open.
+    pub builder: Option<Builder>,
+    /// A chart of the user's that was just removed, and where it was.
+    removed: Option<(usize, Custom)>,
+    /// Selected chart, as an index into [`App::panels`].
     pub panel: usize,
     pub zoom: bool,
     /// Lines scrolled down in the text tabs.
@@ -230,7 +250,13 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new(store: Store, filter: RunFilter) -> Result<Self> {
+        let board = Board::load(store.root());
         let mut app = Self {
+            // Said once, and the dashboard opens all the same.
+            notice: board.problem.clone(),
+            board,
+            builder: None,
+            removed: None,
             store,
             filter,
             all: Vec::new(),
@@ -250,7 +276,6 @@ impl App {
             window: None,
             span: None,
             plot_cols: 80,
-            notice: None,
             metric_filter: String::new(),
             run_filter: String::new(),
             input: None,
@@ -432,6 +457,162 @@ impl App {
             .collect()
     }
 
+    /// Every metric that any listed run has logged.
+    fn all_metrics(&self) -> Vec<String> {
+        let mut metrics: Vec<String> = self
+            .runs()
+            .flat_map(|run| run.summary.metrics.keys().cloned())
+            .collect();
+        metrics.sort();
+        metrics.dedup();
+        metrics
+    }
+
+    /// The charts of the chart views, in the order they are laid out: the
+    /// user's own first, then one for every metric.
+    pub(crate) fn panels(&self) -> Vec<Panel> {
+        let mut panels: Vec<Panel> = Vec::new();
+        if self.tab == Tab::Charts {
+            panels.extend(
+                self.board
+                    .charts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, chart)| {
+                        self.metric_filter.is_empty() || chart.matches(&self.metric_filter)
+                    })
+                    .map(|(at, _)| Panel::Mine(at)),
+            );
+        }
+        panels.extend(self.metric_names().into_iter().map(Panel::Metric));
+        panels
+    }
+
+    /// The place among the user's charts of the selected one, when the
+    /// selected chart is one of theirs.
+    pub(crate) fn selected_mine(&self) -> Option<usize> {
+        if self.focus != Focus::Main || self.tab != Tab::Charts {
+            return None;
+        }
+        match self.panels().get(self.panel) {
+            Some(Panel::Mine(at)) => Some(*at),
+            _ => None,
+        }
+    }
+
+    /// What a chart is drawn against.
+    fn x_of(&self, panel: Option<&Panel>) -> XKind {
+        match panel {
+            Some(Panel::Mine(at)) => self.board.charts.get(*at).map_or(XKind::Step, Custom::x),
+            _ if self.tab == Tab::System => XKind::Time,
+            _ => self.x.clone(),
+        }
+    }
+
+    /// What the selected chart is drawn against.
+    pub(crate) fn selected_x(&self) -> XKind {
+        self.x_of(self.panels().get(self.panel))
+    }
+
+    // -- charts of the user's own ---------------------------------------------
+
+    /// Keep the charts, and say so if that did not work: they are still
+    /// there until the dashboard closes.
+    fn save_board(&mut self) {
+        if let Err(e) = self.board.save() {
+            self.notice = Some(format!("the charts could not be saved: {e}"));
+        }
+    }
+
+    /// Open the form: for a new chart, or to change the one at `editing`.
+    fn open_builder(&mut self, editing: Option<usize>) {
+        // A new chart starts from the one the cursor is on.
+        let suggest = match self.panels().get(self.panel) {
+            Some(Panel::Metric(name)) if self.focus == Focus::Main => Some(name.clone()),
+            _ => None,
+        };
+        let from = editing.and_then(|at| self.board.charts.get(at).map(|chart| (at, chart)));
+        self.builder = Some(Builder::new(
+            self.all_metrics(),
+            self.config_keys(),
+            from,
+            suggest.as_deref(),
+        ));
+    }
+
+    /// Put a chart the form made onto the board, and the cursor onto it.
+    fn keep(&mut self, chart: Custom, editing: Option<usize>) {
+        let at = match editing.filter(|at| *at < self.board.charts.len()) {
+            Some(at) => {
+                self.board.charts[at] = chart;
+                at
+            }
+            None => {
+                self.board.charts.push(chart);
+                self.board.charts.len() - 1
+            }
+        };
+        self.removed = None;
+        self.save_board();
+        // Somewhere it can be seen: a filter might hide it.
+        self.metric_filter.clear();
+        self.set_tab(Tab::Charts);
+        self.focus = Focus::Main;
+        self.zoom = false;
+        self.pointer = None;
+        self.window = None;
+        self.panel = at;
+    }
+
+    fn remove_mine(&mut self, at: usize) {
+        if at >= self.board.charts.len() {
+            return;
+        }
+        let chart = self.board.charts.remove(at);
+        self.notice = Some(format!("removed \"{}\": u puts it back", chart.name()));
+        self.removed = Some((at, chart));
+        self.zoom = false;
+        self.pointer = None;
+        self.window = None;
+        self.save_board_quietly();
+    }
+
+    /// As [`App::save_board`], when there is already something to say.
+    fn save_board_quietly(&mut self) {
+        let said = self.notice.take();
+        self.save_board();
+        if self.notice.is_none() {
+            self.notice = said;
+        }
+    }
+
+    fn put_back(&mut self) {
+        let Some((at, chart)) = self.removed.take() else {
+            return;
+        };
+        let at = at.min(self.board.charts.len());
+        self.board.charts.insert(at, chart);
+        self.save_board();
+        if self.metric_filter.is_empty() && self.tab == Tab::Charts {
+            self.panel = at;
+        }
+    }
+
+    /// Move the selected chart of the user's one place earlier or later.
+    fn move_mine(&mut self, at: usize, later: bool) {
+        if !self.metric_filter.is_empty() {
+            self.notice = Some("clear the filter (esc) to move a chart".to_owned());
+            return;
+        }
+        let to = if later { at + 1 } else { at.wrapping_sub(1) };
+        if to >= self.board.charts.len() {
+            return;
+        }
+        self.board.charts.swap(at, to);
+        self.panel = to;
+        self.save_board();
+    }
+
     /// The latest record of every tensor of the current run, in the order
     /// the tensors were first logged, after the typed filter.
     pub(crate) fn tensor_rows(&self) -> Vec<&TensorRecord> {
@@ -486,6 +667,18 @@ impl App {
             return;
         }
         self.notice = None;
+        if let Some(builder) = &mut self.builder {
+            match builder.key(key) {
+                Outcome::Open => {}
+                Outcome::Cancelled => self.builder = None,
+                Outcome::Made(chart) => {
+                    let editing = builder.editing;
+                    self.builder = None;
+                    self.keep(chart, editing);
+                }
+            }
+            return;
+        }
         if let Some(target) = self.input {
             self.type_key(target, key);
             return;
@@ -506,7 +699,18 @@ impl App {
             }
             KeyCode::Char(c @ '1'..='7') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char('s') => self.smooth = (self.smooth + 1) % SMOOTHING.len(),
-            KeyCode::Char('y') => self.log_y = !self.log_y,
+            // A chart of the user's has a scale of its own.
+            KeyCode::Char('y') => match self.selected_mine() {
+                Some(at) => {
+                    self.board.charts[at].log = !self.board.charts[at].log;
+                    self.save_board();
+                }
+                None => self.log_y = !self.log_y,
+            },
+            KeyCode::Char('a') if self.tab == Tab::Charts => self.open_builder(None),
+            KeyCode::Char('u') if self.tab == Tab::Charts && self.removed.is_some() => {
+                self.put_back();
+            }
             KeyCode::Char('x') => {
                 // Step and time, turn about; from anything else, back to step.
                 let next = if self.x == XKind::Step {
@@ -522,6 +726,7 @@ impl App {
             }
             KeyCode::Char('d') => self.look = self.look.next(),
             KeyCode::Char('c') => self.pinned.clear(),
+            KeyCode::Char('A') => self.pin_listed(),
             KeyCode::Char('/') => {
                 self.input = Some(match (self.focus, self.tab) {
                     (Focus::Main, Tab::Charts | Tab::System | Tab::Weights) => Input::Metrics,
@@ -533,6 +738,24 @@ impl App {
                 Focus::Runs => self.runs_key(code),
                 Focus::Main => self.main_key(code),
             },
+        }
+    }
+
+    /// Pin every listed run, for the charts that take the runs together.
+    /// Up to a number that a screen and a memory can hold: past it, the
+    /// list has to be narrowed first.
+    fn pin_listed(&mut self) {
+        let ids: Vec<String> = self.runs().map(|run| run.meta.id.clone()).collect();
+        for id in ids.iter().take(PIN_AT_ONCE) {
+            if !self.pinned.contains(id) {
+                self.pinned.push(id.clone());
+            }
+        }
+        if ids.len() > PIN_AT_ONCE {
+            self.notice = Some(format!(
+                "pinned the first {PIN_AT_ONCE} of {} listed runs: / narrows the list",
+                ids.len()
+            ));
         }
     }
 
@@ -791,8 +1014,26 @@ impl App {
     }
 
     fn charts_key(&mut self, code: KeyCode) {
-        let count = self.metric_names().len();
+        let panels = self.panels();
+        let count = panels.len();
         let last = count.saturating_sub(1);
+        let mine = self.selected_mine();
+        match (code, mine) {
+            (KeyCode::Char('e'), Some(at)) => return self.open_builder(Some(at)),
+            (KeyCode::Char('D'), Some(at)) => return self.remove_mine(at),
+            (KeyCode::Char('<'), Some(at)) => return self.move_mine(at, false),
+            (KeyCode::Char('>'), Some(at)) => return self.move_mine(at, true),
+            (KeyCode::Char('e' | 'D' | '<' | '>'), None) if self.tab == Tab::Charts => {
+                self.notice = Some(
+                    "that chart is drawn for every metric: a adds one of your own, to change, \
+                     move or remove"
+                        .to_owned(),
+                );
+                return;
+            }
+            _ => {}
+        }
+        let was = (self.panel, self.x_of(panels.get(self.panel)));
         let cols = if self.zoom { 1 } else { self.grid.cols.max(1) };
         let per_page = if self.zoom { 1 } else { self.grid.per_page() };
         // In a zoomed chart, sideways is along the chart.
@@ -848,6 +1089,11 @@ impl App {
                 self.pointer = None;
             }
             _ => {}
+        }
+        // A place along one axis means nothing along another.
+        if self.panel != was.0 && self.x_of(panels.get(self.panel)) != was.1 {
+            self.pointer = None;
+            self.window = None;
         }
     }
 

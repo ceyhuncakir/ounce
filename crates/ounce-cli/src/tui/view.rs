@@ -9,8 +9,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 
-use super::app::{App, Focus, Grid, Input, Tab};
+use super::app::{App, Focus, Grid, Input, Panel, Tab};
+use super::custom::{Builder, Custom, Field, Kind, Of, Picker};
 use crate::chart::{self, Chart, XAxis, bars, heatmap, sparkline};
+use crate::commands::aggregate;
 use crate::commands::plot::{SettingAxis, XKind, setting};
 use crate::fmt;
 use crate::glyphs::Glyphs;
@@ -101,6 +103,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App) {
         draw_main(buf, main_area, app);
     }
     draw_footer(buf, footer, app);
+    if app.builder.is_some() {
+        draw_builder(buf, area, app);
+    }
     if app.help {
         draw_help(buf, area, app);
     }
@@ -403,11 +408,11 @@ fn draw_scrolling(
 // ---------------------------------------------------------------------------
 
 fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
-    let names = app.metric_names();
+    let panels = app.panels();
     let system = app.tab == Tab::System;
     let [info, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
 
-    if names.is_empty() {
+    if panels.is_empty() {
         if !app.metric_filter.is_empty() {
             hint(
                 buf,
@@ -441,11 +446,11 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
         }
         return;
     }
-    app.panel = app.panel.min(names.len() - 1);
+    app.panel = app.panel.min(panels.len() - 1);
 
-    // Fewer metrics than the grid has room for get larger charts.
-    let cols = ((body.width / 46).clamp(1, 4) as usize).min(names.len());
-    let rows = ((body.height / 10).clamp(1, 5) as usize).min(names.len().div_ceil(cols));
+    // Fewer charts than the grid has room for get larger ones.
+    let cols = ((body.width / 46).clamp(1, 4) as usize).min(panels.len());
+    let rows = ((body.height / 10).clamp(1, 5) as usize).min(panels.len().div_ceil(cols));
     app.grid = Grid { cols, rows };
     let per_page = app.grid.per_page();
     let first = if app.zoom {
@@ -456,7 +461,7 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
     let last = if app.zoom {
         first + 1
     } else {
-        (first + per_page).min(names.len())
+        (first + per_page).min(panels.len())
     };
 
     let sep = app.look.glyphs().sep;
@@ -482,26 +487,37 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
         (XKind::Step, _) => {}
     }
     if let Some((from, to)) = app.window {
-        let x = if system { &XKind::Time } else { &app.x };
+        // Along whatever the chart that was zoomed into is drawn against.
+        let x = app.selected_x();
         note(
-            format!("from {} to {}", place(x, from, false), place(x, to, false)),
+            format!(
+                "from {} to {}",
+                place(&x, from, false),
+                place(&x, to, false)
+            ),
             on,
         );
     }
     if !app.metric_filter.is_empty() || app.input == Some(Input::Metrics) {
         note(format!("/{}", app.metric_filter), on);
     }
+    let mine = panels
+        .iter()
+        .filter(|panel| matches!(panel, Panel::Mine(_)))
+        .count();
+    let metrics = panels.len() - mine;
     note(
         if app.zoom {
-            format!("{} of {}", first + 1, names.len())
-        } else if names.len() > per_page {
-            format!("{}-{} of {}", first + 1, last, names.len())
+            format!("{} of {}", first + 1, panels.len())
+        } else if panels.len() > per_page {
+            format!("{}-{} of {}", first + 1, last, panels.len())
         } else {
-            format!(
-                "{} metric{}",
-                names.len(),
-                if names.len() == 1 { "" } else { "s" }
-            )
+            let counted = format!("{metrics} metric{}", if metrics == 1 { "" } else { "s" });
+            if mine > 0 {
+                format!("{mine} of your own, {counted}")
+            } else {
+                counted
+            }
         },
         DIM,
     );
@@ -511,19 +527,95 @@ fn draw_charts(buf: &mut Buffer, area: Rect, app: &mut App) {
     if app.zoom {
         // The cursor and the zoom keys need to know how far the chart's
         // data reaches and how many columns it is drawn on.
-        app.span = draw_panel(buf, body, app, &names[first], focused, true);
+        app.span = draw_one(buf, body, app, &panels[first], focused, true);
         app.plot_cols = body.width.saturating_sub(8).max(2);
         return;
     }
     let app = &*app;
     let row_areas = Layout::vertical(vec![Constraint::Ratio(1, rows as u32); rows]).split(body);
-    for (i, name) in names[first..last].iter().enumerate() {
+    for (i, panel) in panels[first..last].iter().enumerate() {
         let col_areas = Layout::horizontal(vec![Constraint::Ratio(1, cols as u32); cols])
             .spacing(2)
             .split(row_areas[i / cols]);
         let selected = focused && first + i == app.panel;
-        draw_panel(buf, col_areas[i % cols], app, name, selected, false);
+        draw_one(buf, col_areas[i % cols], app, panel, selected, false);
     }
+}
+
+/// What one chart of curves or points shows, however it came to be on the
+/// screen: drawn for a metric, or put together by the user.
+struct Spec {
+    title: String,
+    /// The metrics on it; each run on the charts has a curve for each.
+    metrics: Vec<String>,
+    x: XKind,
+    log_y: bool,
+    /// Of the system load, not of what the run logged.
+    system: bool,
+    /// One of the user's own, which can be about metrics that no run on
+    /// the charts has.
+    mine: bool,
+}
+
+/// Draw the chart at one place of the grid. Returns how far its data
+/// reaches along the horizontal axis, where there is an "along".
+fn draw_one(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    panel: &Panel,
+    selected: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    match panel {
+        Panel::Metric(name) => {
+            let system = app.tab == Tab::System;
+            let spec = Spec {
+                title: name.clone(),
+                metrics: vec![name.clone()],
+                x: if system { XKind::Time } else { app.x.clone() },
+                log_y: app.log_y,
+                system,
+                mine: false,
+            };
+            draw_spec(buf, area, app, &spec, selected, zoomed)
+        }
+        Panel::Mine(at) => {
+            let chart = app.board.charts.get(*at)?;
+            draw_mine(buf, area, app, chart, selected, zoomed)
+        }
+    }
+}
+
+/// Draw a chart of the user's.
+fn draw_mine(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    chart: &Custom,
+    selected: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    match chart.kind {
+        Kind::Bars => draw_bars(buf, area, app, chart, selected),
+        Kind::Boxes => draw_boxes(buf, area, app, chart, selected),
+        Kind::Heatmap => draw_heatmap(buf, area, app, chart, selected),
+        Kind::Histogram => draw_histogram(buf, area, app, chart, selected),
+        Kind::Bands => return draw_bands(buf, area, app, chart, selected, zoomed),
+        Kind::Lines | Kind::Points => {}
+    }
+    if !matches!(chart.kind, Kind::Lines | Kind::Points) {
+        return None;
+    }
+    let spec = Spec {
+        title: chart.name(),
+        metrics: chart.metrics.clone(),
+        x: chart.x(),
+        log_y: chart.log,
+        system: false,
+        mine: true,
+    };
+    draw_spec(buf, area, app, &spec, selected, zoomed)
 }
 
 /// A place on the horizontal axis, in words: `step 1,200`, `2m 03s`,
@@ -562,24 +654,23 @@ fn panel_title(name: &str, width: u16, selected: bool, glyphs: &Glyphs) -> Span<
     )
 }
 
-/// Draw one chart. Returns how far its data reaches along the horizontal
-/// axis, whatever stretch of that is being shown.
-fn draw_panel(
+/// Draw one chart of curves. Returns how far its data reaches along the
+/// horizontal axis, whatever stretch of that is being shown.
+fn draw_spec(
     buf: &mut Buffer,
     area: Rect,
     app: &App,
-    name: &str,
+    spec: &Spec,
     selected: bool,
     zoomed: bool,
 ) -> Option<(f64, f64)> {
     if area.height < 3 || area.width < 12 {
         return None;
     }
-    let system = app.tab == Tab::System;
-    let x = if system { XKind::Time } else { app.x.clone() };
-    if let XKind::Config(key) = &x {
-        return draw_setting_panel(buf, area, app, name, key, selected, zoomed);
+    if let XKind::Config(key) = &spec.x {
+        return draw_setting_panel(buf, area, app, spec, key, selected, zoomed);
     }
+    let x = &spec.x;
     let axis = match x {
         XKind::Time => XAxis::Time,
         XKind::Metric(_) => XAxis::Value,
@@ -587,11 +678,20 @@ fn draw_panel(
     };
     let weight = app.smoothing();
     let glyphs = app.look.glyphs();
+    let runs = app.shown();
+    // Several metrics on one chart have to be told apart as well as the
+    // runs. With one run on the charts, each metric gets a colour. With
+    // several, every run keeps the colour it has everywhere else, and the
+    // metrics are told apart by a mark on the curve.
+    let several = spec.metrics.len() > 1;
+    let by_metric = several && runs.len() == 1;
 
-    /// One run's curve on this chart.
+    /// One curve on this chart: one metric of one run.
     struct Shown {
         color: Color,
+        mark: Option<char>,
         run: String,
+        metric: usize,
         raw: Vec<(f64, f64)>,
         smooth: Vec<(f64, f64)>,
         last: f64,
@@ -599,39 +699,61 @@ fn draw_panel(
         bad: usize,
     }
     let mut shown: Vec<Shown> = Vec::new();
-    for (color_index, run) in app.shown() {
+    for (color_index, run) in &runs {
         let Some(data) = app.data(&run.meta.id) else {
             continue;
         };
-        let scalars = if system { &data.system } else { &data.scalars };
-        let Some(series) = scalars.get(name) else {
-            continue;
+        let scalars = if spec.system {
+            &data.system
+        } else {
+            &data.scalars
         };
-        // Smoothing follows the order things were logged in, so it comes
-        // before the points are moved along another axis.
-        let raw = series::points(series, axis, run.meta.created);
-        let mut smooth = raw.clone();
-        if weight > 0.0 {
-            series::smooth(&mut smooth, weight);
+        for (metric, name) in spec.metrics.iter().enumerate() {
+            let Some(series) = scalars.get(name) else {
+                continue;
+            };
+            // Smoothing follows the order things were logged in, so it
+            // comes before the points are moved along another axis.
+            let raw = series::points(series, axis, run.meta.created);
+            let mut smooth = raw.clone();
+            if weight > 0.0 {
+                series::smooth(&mut smooth, weight);
+            }
+            let (raw, smooth) = match x {
+                XKind::Metric(other) => match scalars.get(other) {
+                    Some(other) => (
+                        series::against(&raw, other),
+                        series::against(&smooth, other),
+                    ),
+                    None => continue,
+                },
+                _ => (raw, smooth),
+            };
+            shown.push(Shown {
+                color: chart::color(if by_metric { metric } else { *color_index }),
+                mark: (several && !by_metric)
+                    .then(|| glyphs.markers[metric % glyphs.markers.len()]),
+                run: run.meta.name.clone(),
+                metric,
+                raw,
+                smooth,
+                last: series.last().unwrap_or(f64::NAN),
+                bad: series.values.iter().filter(|v| !v.is_finite()).count(),
+            });
         }
-        let (raw, smooth) = match &x {
-            XKind::Metric(other) => match scalars.get(other) {
-                Some(other) => (
-                    series::against(&raw, other),
-                    series::against(&smooth, other),
-                ),
-                None => continue,
-            },
-            _ => (raw, smooth),
+    }
+    let mut title = vec![panel_title(&spec.title, area.width, selected, glyphs)];
+    if shown.is_empty() && spec.mine {
+        // A chart of the user's is there whatever the runs on it have.
+        buf.set_line(area.x, area.y, &Line::from(title), area.width);
+        let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        let what = spec.metrics.join(", ");
+        let lacking = match x {
+            XKind::Metric(other) => format!("no run on the charts has {what} and {other}"),
+            _ => format!("no run on the charts has logged {what}"),
         };
-        shown.push(Shown {
-            color: chart::color(color_index),
-            run: run.meta.name.clone(),
-            raw,
-            smooth,
-            last: series.last().unwrap_or(f64::NAN),
-            bad: series.values.iter().filter(|v| !v.is_finite()).count(),
-        });
+        hint(buf, below, &[&lacking]);
+        return None;
     }
     // Joined into a line only where that makes a curve.
     let joined = shown.iter().all(|s| series::is_ordered(&s.raw));
@@ -655,7 +777,19 @@ fn draw_panel(
         }
     };
 
-    let mut title = vec![panel_title(name, area.width, selected, glyphs)];
+    if several && !by_metric {
+        // Which mark is which metric: the colours say which run.
+        for (metric, name) in spec.metrics.iter().enumerate() {
+            title.push(Span::styled(
+                format!(
+                    " {} {}",
+                    glyphs.markers[metric % glyphs.markers.len()],
+                    glyphs.truncate(name, 18)
+                ),
+                DIM,
+            ));
+        }
+    }
     let mut lines: Vec<chart::Line> = Vec::new();
     let mut legend: Vec<Line<'static>> = Vec::new();
     let cursor = app.pointer.filter(|_| zoomed && joined);
@@ -665,26 +799,51 @@ fn draw_panel(
             if weight > 0.0 {
                 lines.push(chart::Line::new(one.color, raw.clone()).faint());
             }
-            lines.push(chart::Line::new(one.color, smooth.clone()));
+            lines.push(chart::Line::new(one.color, smooth.clone()).marked(one.mark));
         } else {
-            lines.push(chart::Line::new(one.color, smooth.clone()).scattered());
+            lines.push(
+                chart::Line::new(one.color, smooth.clone())
+                    .scattered()
+                    .marked(one.mark),
+            );
         }
         let value_style = if one.last.is_finite() {
             Style::new().fg(one.color)
         } else {
             Style::new().fg(Color::Red)
         };
-        title.push(Span::styled(
-            format!(" {}", fmt::num(one.last)),
-            value_style,
-        ));
+        let metric = &spec.metrics[one.metric];
+        if by_metric {
+            // Each metric by its name, in its colour, with its last value.
+            title.push(Span::styled(
+                format!(" {} {}", glyphs.truncate(metric, 18), fmt::num(one.last)),
+                value_style,
+            ));
+        } else if !several {
+            title.push(Span::styled(
+                format!(" {}", fmt::num(one.last)),
+                value_style,
+            ));
+        }
         if !zoomed {
             continue;
         }
-        let swatch = glyphs.swatch.to_string().repeat(3);
+        let swatch = match one.mark {
+            Some(mark) => format!("{0}{mark}{0}", glyphs.swatch),
+            None => glyphs.swatch.to_string().repeat(3),
+        };
+        let label = if several {
+            format!(
+                "{}  {}",
+                glyphs.truncate(&one.run, 20),
+                glyphs.truncate(metric, 20)
+            )
+        } else {
+            glyphs.truncate(&one.run, 28)
+        };
         let mut spans = vec![
             Span::styled(format!(" {swatch} "), Style::new().fg(one.color)),
-            Span::raw(format!("{}  ", glyphs.truncate(&one.run, 28))),
+            Span::raw(format!("{label}  ")),
         ];
         match cursor.and_then(|at| series::nearest(&smooth, at)) {
             // Under the cursor: the value there, and exactly where "there"
@@ -694,7 +853,7 @@ fn draw_panel(
                     fmt::num(value),
                     Style::new().fg(one.color).add_modifier(Modifier::BOLD),
                 ));
-                spans.push(Span::styled(format!("  at {}", place(&x, at, true)), DIM));
+                spans.push(Span::styled(format!("  at {}", place(x, at, true)), DIM));
             }
             None => {
                 spans.push(Span::styled(
@@ -737,7 +896,883 @@ fn draw_panel(
     );
     Chart {
         x_axis: axis,
-        log_y: app.log_y,
+        log_y: spec.log_y,
+        grid: true,
+        x_range: app.window,
+        cursor,
+        ..Chart::new(&lines, app.look)
+    }
+    .render(chart_area, buf);
+    for (i, line) in legend.iter().take(legend_rows as usize).enumerate() {
+        buf.set_line(area.x, chart_area.bottom() + i as u16, line, area.width);
+    }
+    extent
+}
+
+/// A chart of bars: one for each listed run, as long as a value of one
+/// metric is large. The smallest comes first, as `ounce ls --sort` has
+/// them, and the runs on the other charts keep their colours.
+fn draw_bars(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected: bool) {
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+    let glyphs = app.look.glyphs();
+    let Some(metric) = chart.metrics.first() else {
+        return;
+    };
+    let mut rows: Vec<(&ounce::RunInfo, f64)> = app
+        .runs()
+        .filter_map(|run| {
+            let digest = run.summary.metrics.get(metric)?;
+            Some((run, aggregate(digest, chart.value.agg())?))
+        })
+        .collect();
+    // What is not a number has no place in an order: last.
+    rows.sort_by(|a, b| {
+        b.1.is_finite()
+            .cmp(&a.1.is_finite())
+            .then(a.1.total_cmp(&b.1))
+    });
+    let finite = || rows.iter().map(|row| row.1).filter(|v| v.is_finite());
+    let lo = finite().fold(f64::INFINITY, f64::min);
+    let hi = finite().fold(f64::NEG_INFINITY, f64::max);
+    // How far along its row a value reaches, from 0 to 1.
+    let log = chart.log && lo > 0.0;
+    let from_zero = lo >= 0.0;
+    let reach = |value: f64| -> f64 {
+        if !value.is_finite() {
+            0.0
+        } else if log {
+            // From the power of ten below the smallest, so that the
+            // smallest has a bar too.
+            let floor = 10f64.powf(lo.log10().floor());
+            let floor = if floor < lo { floor } else { floor / 10.0 };
+            (value.ln() - floor.ln()) / (hi.ln() - floor.ln())
+        } else if from_zero {
+            if hi > 0.0 { value / hi } else { 0.0 }
+        } else if hi > lo {
+            (value - lo) / (hi - lo)
+        } else {
+            1.0
+        }
+    };
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {} of {} run{}{}",
+            of_words(chart.value),
+            rows.len(),
+            if rows.len() == 1 { "" } else { "s" },
+            if log {
+                ", log scale"
+            } else if from_zero {
+                ""
+            } else {
+                ", from the lowest"
+            }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    if rows.is_empty() {
+        hint(buf, below, &[&format!("no run here has logged {metric}")]);
+        return;
+    }
+
+    // More runs than rows: the last row says how many are not shown.
+    let fits = below.height as usize;
+    let listed = if rows.len() > fits {
+        fits.saturating_sub(1)
+    } else {
+        rows.len()
+    };
+    let names = rows[..listed]
+        .iter()
+        .map(|(run, _)| style::width(&run.meta.name))
+        .max()
+        .unwrap_or(0)
+        .min(18)
+        .min(below.width as usize / 3);
+    let values: Vec<String> = rows[..listed].iter().map(|row| fmt::num(row.1)).collect();
+    let value_width = values.iter().map(String::len).max().unwrap_or(0);
+    let bar_width = (below.width as usize).saturating_sub(names + value_width + 4);
+    let current = app.current().map(|run| run.meta.id.as_str());
+    for (i, ((run, value), text)) in rows[..listed].iter().zip(&values).enumerate() {
+        let y = below.y + i as u16;
+        let color = app.color_of(&run.meta.id).map(chart::color);
+        let name_style = match color {
+            Some(color) => Style::new().fg(color),
+            None => DIM,
+        };
+        let name_style = if current == Some(run.meta.id.as_str()) {
+            name_style.add_modifier(Modifier::BOLD)
+        } else {
+            name_style
+        };
+        buf.set_stringn(
+            below.x + 1,
+            y,
+            glyphs.truncate(&run.meta.name, names),
+            names,
+            name_style,
+        );
+        // Anything above nothing gets a cell, so that it can be seen.
+        let cells = (reach(*value) * bar_width as f64).round() as usize;
+        let cells = if value.is_finite() && reach(*value) > 0.0 {
+            cells.clamp(1, bar_width.max(1))
+        } else {
+            0
+        }
+        .min(bar_width);
+        let bar_x = below.x + 1 + names as u16 + 1;
+        buf.set_string(
+            bar_x,
+            y,
+            glyphs.bar_done.to_string().repeat(cells),
+            Style::new().fg(color.unwrap_or(Color::Gray)),
+        );
+        let value_style = if value.is_finite() {
+            Style::new()
+        } else {
+            Style::new().fg(Color::Red)
+        };
+        let value_x = (below.right() as usize).saturating_sub(value_width + 1) as u16;
+        buf.set_stringn(
+            value_x,
+            y,
+            format!("{text:>value_width$}"),
+            value_width,
+            value_style,
+        );
+    }
+    if listed < rows.len() {
+        buf.set_stringn(
+            below.x + 1,
+            below.y + listed as u16,
+            format!("and {} more", rows.len() - listed),
+            below.width as usize - 1,
+            DIM,
+        );
+    }
+}
+
+/// What a chart of a value of each run says it is of.
+fn of_words(of: Of) -> &'static str {
+    match of {
+        Of::Last => "last value",
+        Of::Min => "lowest value",
+        Of::Max => "highest value",
+        Of::Mean => "mean",
+    }
+}
+
+/// The value of each listed run that a chart of the user's is about: the
+/// last, lowest, highest or mean of what the run logged of the chart's
+/// metric. Runs without a number there are left out.
+fn values_by_run<'a>(app: &'a App, chart: &Custom) -> Vec<(&'a ounce::RunInfo, f64)> {
+    let Some(metric) = chart.metrics.first() else {
+        return Vec::new();
+    };
+    app.runs()
+        .filter_map(|run| {
+            let digest = run.summary.metrics.get(metric)?;
+            let value = aggregate(digest, chart.value.agg())?;
+            value.is_finite().then_some((run, value))
+        })
+        .collect()
+}
+
+/// The values a setting takes, each once and in order: numbers by size,
+/// anything else by name.
+fn ordered(values: impl Iterator<Item = serde_json::Value>) -> Vec<String> {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for value in values {
+        if !all
+            .iter()
+            .any(|seen| fmt::value(seen) == fmt::value(&value))
+        {
+            all.push(value);
+        }
+    }
+    if all.iter().all(serde_json::Value::is_number) {
+        all.sort_by(|a, b| {
+            let number = |v: &serde_json::Value| v.as_f64().unwrap_or(f64::NAN);
+            number(a).total_cmp(&number(b))
+        });
+    } else {
+        all.sort_by_key(fmt::value);
+    }
+    all.iter().map(fmt::value).collect()
+}
+
+/// Where a value lies between the lowest and the highest of some values.
+struct Scale {
+    lo: f64,
+    hi: f64,
+    log: bool,
+}
+
+impl Scale {
+    /// The scale that `values` span. Logarithmic only if that was asked for
+    /// and all of them are above zero.
+    fn of(values: impl Iterator<Item = f64>, log: bool) -> Option<Self> {
+        let (lo, hi) = values
+            .filter(|v| v.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        (lo <= hi).then_some(Self {
+            lo,
+            hi,
+            log: log && lo > 0.0,
+        })
+    }
+
+    /// From 0 at the lowest to 1 at the highest. Values that are all the
+    /// same sit in the middle.
+    fn place(&self, value: f64) -> f64 {
+        if self.hi <= self.lo {
+            0.5
+        } else if self.log {
+            (value.ln() - self.lo.ln()) / (self.hi.ln() - self.lo.ln())
+        } else {
+            (value - self.lo) / (self.hi - self.lo)
+        }
+    }
+
+    /// The ends of the scale under a plot that starts at `x` and is `width`
+    /// cells wide.
+    fn draw_ends(&self, buf: &mut Buffer, x: u16, y: u16, width: usize) {
+        let (lo, hi) = (fmt::num(self.lo), fmt::num(self.hi));
+        buf.set_stringn(x, y, &lo, width, DIM);
+        if width > lo.len() + hi.len() + 1 {
+            buf.set_string(x + (width - hi.len()) as u16, y, &hi, DIM);
+        }
+    }
+}
+
+/// The value a `q`-th of the way through `sorted`, between its neighbours
+/// where it falls between two.
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    let at = q * (sorted.len() - 1) as f64;
+    let below = sorted[at.floor() as usize];
+    let above = sorted[at.ceil() as usize];
+    below + (above - below) * (at - at.floor())
+}
+
+/// A chart of boxes: how a value of one metric spreads over the listed
+/// runs, for each value of a setting. A line from the lowest to the
+/// highest, a box from the first quartile to the third, a mark at the
+/// median.
+fn draw_boxes(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected: bool) {
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+    let glyphs = app.look.glyphs();
+    let Some(metric) = chart.metrics.first() else {
+        return;
+    };
+    let rows = values_by_run(app, chart);
+    let mut groups: Vec<(String, Vec<f64>)> = if chart.by.is_empty() {
+        vec![(
+            "all runs".to_owned(),
+            rows.iter().map(|row| row.1).collect(),
+        )]
+    } else {
+        ordered(rows.iter().filter_map(|(run, _)| setting(run, &chart.by)))
+            .into_iter()
+            .map(|label| {
+                let values = rows
+                    .iter()
+                    .filter(|(run, _)| {
+                        setting(run, &chart.by).is_some_and(|v| fmt::value(&v) == label)
+                    })
+                    .map(|row| row.1)
+                    .collect();
+                (label, values)
+            })
+            .collect()
+    };
+    groups.retain(|(_, values)| !values.is_empty());
+    for (_, values) in &mut groups {
+        values.sort_by(f64::total_cmp);
+    }
+    let counted: usize = groups.iter().map(|group| group.1.len()).sum();
+    let scale = Scale::of(
+        groups.iter().flat_map(|group| group.1.iter().copied()),
+        chart.log,
+    );
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {} of {counted} run{}{}",
+            of_words(chart.value),
+            if counted == 1 { "" } else { "s" },
+            if scale.as_ref().is_some_and(|scale| scale.log) {
+                ", log scale"
+            } else {
+                ""
+            }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let Some(scale) = scale else {
+        let lacking = if rows.is_empty() {
+            format!("no run here has logged {metric}")
+        } else {
+            format!("no run here has {} in its config", chart.by)
+        };
+        hint(buf, below, &[&lacking]);
+        return;
+    };
+
+    // A line is kept for the ends of the scale, and one more to say what
+    // does not fit.
+    let fits = (below.height as usize).saturating_sub(1);
+    let listed = if groups.len() > fits {
+        fits.saturating_sub(1)
+    } else {
+        groups.len()
+    };
+    let labels = groups[..listed]
+        .iter()
+        .map(|(label, _)| style::width(label))
+        .max()
+        .unwrap_or(0)
+        .min(16)
+        .min(below.width as usize / 3);
+    let texts: Vec<String> = groups[..listed]
+        .iter()
+        .map(|(_, values)| format!("{} ({})", fmt::num(quantile(values, 0.5)), values.len()))
+        .collect();
+    let text_width = texts.iter().map(String::len).max().unwrap_or(0);
+    let plot = (below.width as usize).saturating_sub(labels + text_width + 4);
+    let plot_x = below.x + 1 + labels as u16 + 1;
+    for (i, ((label, values), text)) in groups[..listed].iter().zip(&texts).enumerate() {
+        let y = below.y + i as u16;
+        let color = chart::color(i);
+        let tint = Style::new().fg(color);
+        buf.set_stringn(below.x + 1, y, glyphs.truncate(label, labels), labels, tint);
+        if plot >= 3 {
+            let cell = |value: f64| -> u16 {
+                plot_x + (scale.place(value) * (plot - 1) as f64).round() as u16
+            };
+            let (lowest, highest) = (values[0], values[values.len() - 1]);
+            let line = glyphs.axis_h.to_string();
+            for x in cell(lowest)..=cell(highest) {
+                buf.set_string(x, y, &line, tint);
+            }
+            if values.len() > 1 {
+                let end = glyphs.axis_v.to_string();
+                buf.set_string(cell(lowest), y, &end, tint);
+                buf.set_string(cell(highest), y, &end, tint);
+                let solid = glyphs.bar_done.to_string();
+                for x in cell(quantile(values, 0.25))..=cell(quantile(values, 0.75)) {
+                    buf.set_string(x, y, &solid, tint);
+                }
+            }
+            // The median, standing out from the box it is in.
+            buf.set_string(
+                cell(quantile(values, 0.5)),
+                y,
+                glyphs.axis_v.to_string(),
+                BOLD,
+            );
+        }
+        let text_x = (below.right() as usize).saturating_sub(text_width + 1) as u16;
+        buf.set_stringn(
+            text_x,
+            y,
+            format!("{text:>text_width$}"),
+            text_width,
+            Style::new(),
+        );
+    }
+    let mut y = below.y + listed as u16;
+    if plot >= 3 && y < below.bottom() {
+        scale.draw_ends(buf, plot_x, y, plot);
+        y += 1;
+    }
+    if listed < groups.len() && y < below.bottom() {
+        buf.set_stringn(
+            below.x + 1,
+            y,
+            format!("and {} more", groups.len() - listed),
+            below.width as usize - 1,
+            DIM,
+        );
+    }
+}
+
+/// A heatmap: a value of one metric by two settings. A cell for each pair
+/// of their values, holding the mean over the runs that have that pair,
+/// with a patch that is denser the larger the number is.
+fn draw_heatmap(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected: bool) {
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+    let glyphs = app.look.glyphs();
+    let Some(metric) = chart.metrics.first() else {
+        return;
+    };
+    let down = chart.by.as_str();
+    let across = match chart.x() {
+        XKind::Config(key) => key,
+        _ => String::new(),
+    };
+    // The runs that have a number and both settings.
+    let placed: Vec<(String, String, f64)> = values_by_run(app, chart)
+        .into_iter()
+        .filter_map(|(run, value)| {
+            Some((
+                fmt::value(&setting(run, &across)?),
+                fmt::value(&setting(run, down)?),
+                value,
+            ))
+        })
+        .collect();
+    let having = |key: &str| -> Vec<String> {
+        ordered(
+            app.runs()
+                .filter(|run| {
+                    let both = setting(run, &across).is_some() && setting(run, down).is_some();
+                    both && run.summary.metrics.contains_key(metric)
+                })
+                .filter_map(|run| setting(run, key)),
+        )
+    };
+    let (columns, lines) = (having(&across), having(down));
+    let mean = |column: &str, line: &str| -> Option<f64> {
+        let (sum, count) = placed
+            .iter()
+            .filter(|(x, y, _)| x == column && y == line)
+            .fold((0.0, 0usize), |(sum, count), cell| {
+                (sum + cell.2, count + 1)
+            });
+        (count > 0).then(|| sum / count as f64)
+    };
+    let scale = Scale::of(
+        columns
+            .iter()
+            .flat_map(|column| lines.iter().filter_map(|line| mean(column, line))),
+        chart.log,
+    );
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {}, mean of the runs in a cell, {} run{}{}",
+            of_words(chart.value),
+            placed.len(),
+            if placed.len() == 1 { "" } else { "s" },
+            if scale.as_ref().is_some_and(|scale| scale.log) {
+                ", log scale"
+            } else {
+                ""
+            }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let Some(scale) = scale else {
+        hint(
+            buf,
+            below,
+            &[&format!("no run here has {metric}, {across} and {down}")],
+        );
+        return;
+    };
+
+    let texts = |column: &str| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| mean(column, line).map_or_else(|| "-".to_owned(), fmt::num))
+            .collect()
+    };
+    let number = columns
+        .iter()
+        .flat_map(|column| texts(column))
+        .map(|text| text.len())
+        .max()
+        .unwrap_or(1);
+    // A patch of two cells, a gap, the number; and a gap to the next.
+    let cell = columns
+        .iter()
+        .map(|column| style::width(column))
+        .max()
+        .unwrap_or(0)
+        .max(number + 3)
+        + 2;
+    let labels = lines
+        .iter()
+        .map(|line| style::width(line))
+        .max()
+        .unwrap_or(0)
+        .max(style::width(down))
+        .min(14)
+        .min(below.width as usize / 3);
+    let room = (below.width as usize).saturating_sub(labels + 2);
+    let across_fit = (room / cell).clamp(1, columns.len().max(1));
+    let down_fit = (below.height as usize).saturating_sub(1);
+    let listed = if lines.len() > down_fit {
+        down_fit.saturating_sub(1)
+    } else {
+        lines.len()
+    };
+    let first_x = below.x + 1 + labels as u16 + 1;
+
+    // The heading: what the lines are of, then what each column is.
+    buf.set_stringn(
+        below.x + 1,
+        below.y,
+        glyphs.truncate(down, labels),
+        labels,
+        DIM,
+    );
+    for (i, column) in columns.iter().take(across_fit).enumerate() {
+        let text = glyphs.truncate(column, cell - 2);
+        let x = first_x + (i * cell) as u16;
+        buf.set_stringn(x, below.y, format!("{text:>0$}", cell - 2), cell - 2, BOLD);
+    }
+    if across_fit < columns.len() {
+        let x = first_x + (across_fit * cell) as u16;
+        if x < below.right() {
+            buf.set_stringn(
+                x,
+                below.y,
+                format!("+{}", columns.len() - across_fit),
+                (below.right() - x) as usize,
+                DIM,
+            );
+        }
+    }
+    let shades = glyphs.shades;
+    for (j, line) in lines.iter().take(listed).enumerate() {
+        let y = below.y + 1 + j as u16;
+        buf.set_stringn(below.x + 1, y, glyphs.truncate(line, labels), labels, BOLD);
+        for (i, column) in columns.iter().take(across_fit).enumerate() {
+            let x = first_x + (i * cell) as u16;
+            match mean(column, line) {
+                Some(value) => {
+                    let level = (scale.place(value) * (shades.len() - 1) as f64).round() as usize;
+                    let patch = shades[level.min(shades.len() - 1)].to_string().repeat(2);
+                    let text = fmt::num(value);
+                    let at = x + (cell - 2 - text.len().min(cell - 2)) as u16;
+                    if cell - 2 >= text.len() + 3 {
+                        buf.set_string(at - 3, y, patch, Style::new().fg(Color::Cyan));
+                    }
+                    buf.set_stringn(at, y, text, cell - 2, Style::new());
+                }
+                // No run has this pair.
+                None => buf.set_string(x + (cell - 3) as u16, y, "-", DIM),
+            }
+        }
+    }
+    if listed < lines.len() {
+        buf.set_stringn(
+            below.x + 1,
+            below.y + 1 + listed as u16,
+            format!("and {} more", lines.len() - listed),
+            below.width as usize - 1,
+            DIM,
+        );
+    }
+}
+
+/// A histogram for each run on the charts: how often its metric took each
+/// of its values. The runs share the scale under them, so their shapes can
+/// be compared.
+fn draw_histogram(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected: bool) {
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+    let glyphs = app.look.glyphs();
+    let Some(metric) = chart.metrics.first() else {
+        return;
+    };
+    let runs: Vec<(Color, &str, Vec<f64>)> = app
+        .shown()
+        .into_iter()
+        .filter_map(|(color, run)| {
+            let series = app.data(&run.meta.id)?.scalars.get(metric)?;
+            let values: Vec<f64> = series
+                .values
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .collect();
+            (!values.is_empty()).then(|| (chart::color(color), run.meta.name.as_str(), values))
+        })
+        .collect();
+    let total: usize = runs.iter().map(|run| run.2.len()).sum();
+    let scale = Scale::of(runs.iter().flat_map(|run| run.2.iter().copied()), chart.log);
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {} value{}{}",
+            fmt::count(total as u64),
+            if total == 1 { "" } else { "s" },
+            if scale.as_ref().is_some_and(|scale| scale.log) {
+                ", log scale"
+            } else {
+                ""
+            }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let Some(scale) = scale else {
+        hint(
+            buf,
+            below,
+            &[&format!("no run on the charts has logged {metric}")],
+        );
+        return;
+    };
+
+    // Every run gets a strip of the same height, as tall as there is room
+    // for; the line under them is for the ends of the scale.
+    let rows = (below.height as usize).saturating_sub(1).max(1);
+    let listed = runs.len().min(rows);
+    let tall = (rows / listed).max(1);
+    let labels = runs[..listed]
+        .iter()
+        .map(|run| style::width(run.1))
+        .max()
+        .unwrap_or(0)
+        .min(14)
+        .min(below.width as usize / 4);
+    let bins = (below.width as usize)
+        .saturating_sub(labels + 3)
+        .clamp(1, 120);
+    let plot_x = below.x + 1 + labels as u16 + 1;
+    let levels = glyphs.bars;
+    for (i, (color, name, values)) in runs[..listed].iter().enumerate() {
+        let base = below.y + ((i + 1) * tall) as u16 - 1;
+        if base >= below.bottom() {
+            break;
+        }
+        let tint = Style::new().fg(*color);
+        buf.set_stringn(
+            below.x + 1,
+            base,
+            glyphs.truncate(name, labels),
+            labels,
+            tint,
+        );
+        let mut counts = vec![0usize; bins];
+        for value in values {
+            let bin = (scale.place(*value) * bins as f64) as usize;
+            counts[bin.min(bins - 1)] += 1;
+        }
+        let most = counts.iter().copied().max().unwrap_or(0).max(1);
+        // A bar is so many steps high, a cell holding as many steps as the
+        // style has marks for; whatever was counted at all shows one.
+        let steps = tall * levels.len();
+        for (bin, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let height = ((count as f64 / most as f64) * steps as f64).round() as usize;
+            let mut left = height.clamp(1, steps);
+            for row in 0..tall {
+                if left == 0 {
+                    break;
+                }
+                let here = left.min(levels.len());
+                buf.set_string(
+                    plot_x + bin as u16,
+                    base - row as u16,
+                    levels[here - 1].to_string(),
+                    tint,
+                );
+                left -= here;
+            }
+        }
+    }
+    let under = below.y + (listed * tall) as u16;
+    if under < below.bottom() {
+        scale.draw_ends(buf, plot_x, under, bins);
+    }
+}
+
+/// A chart of bands: the runs on the charts taken together, as the mean of
+/// their curves with the range they span behind it. One band for each value
+/// of a setting, when the chart groups them by one.
+fn draw_bands(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    chart: &Custom,
+    selected: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    if area.height < 3 || area.width < 12 {
+        return None;
+    }
+    let glyphs = app.look.glyphs();
+    let metric = chart.metrics.first()?;
+    let x = chart.x();
+    let axis = if x == XKind::Time {
+        XAxis::Time
+    } else {
+        XAxis::Step
+    };
+    let weight = app.smoothing();
+    /// The curves of the runs that are taken together.
+    type Curves = Vec<Vec<(f64, f64)>>;
+    // The runs on the charts, by what they are grouped by.
+    let mut groups: Vec<(String, Curves)> = Vec::new();
+    for (_, run) in app.shown() {
+        let Some(series) = app
+            .data(&run.meta.id)
+            .and_then(|data| data.scalars.get(metric))
+        else {
+            continue;
+        };
+        let label = if chart.by.is_empty() {
+            "all runs".to_owned()
+        } else {
+            match setting(run, &chart.by) {
+                Some(value) => format!("{}={}", chart.by, fmt::value(&value)),
+                None => format!("no {}", chart.by),
+            }
+        };
+        let mut points = series::points(series, axis, run.meta.created);
+        if weight > 0.0 {
+            series::smooth(&mut points, weight);
+        }
+        match groups.iter_mut().find(|(known, _)| *known == label) {
+            Some((_, curves)) => curves.push(points),
+            None => groups.push((label, vec![points])),
+        }
+    }
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    let runs: usize = groups.iter().map(|group| group.1.len()).sum();
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(" {runs} run{}", if runs == 1 { "" } else { "s" }),
+        DIM,
+    ));
+    if groups.is_empty() {
+        buf.set_line(area.x, area.y, &Line::from(title), area.width);
+        let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        hint(
+            buf,
+            below,
+            &[&format!("no run on the charts has logged {metric}")],
+        );
+        return None;
+    }
+
+    let inside = |at: f64| {
+        app.window
+            .is_none_or(|(from, to)| (from..=to).contains(&at))
+    };
+    let cursor = app.pointer.filter(|_| zoomed);
+    let mut lines: Vec<chart::Line> = Vec::new();
+    let mut legend: Vec<Line<'static>> = Vec::new();
+    let mut extent: Option<(f64, f64)> = None;
+    for (i, (label, curves)) in groups.iter().enumerate() {
+        let color = chart::color(i);
+        let band = crate::groups::band(curves);
+        for point in &band {
+            extent = Some(match extent {
+                Some((lo, hi)) => (lo.min(point.0), hi.max(point.0)),
+                None => (point.0, point.0),
+            });
+        }
+        let seen: Vec<_> = band
+            .iter()
+            .copied()
+            .filter(|point| inside(point.0))
+            .collect();
+        let mean: Vec<(f64, f64)> = seen.iter().map(|&(at, mean, ..)| (at, mean)).collect();
+        let last = band.last().copied();
+        if let Some((_, mean, ..)) = last {
+            title.push(Span::styled(
+                format!(" {}", fmt::num(mean)),
+                Style::new().fg(color),
+            ));
+        }
+        if zoomed {
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {} ", glyphs.swatch.to_string().repeat(3)),
+                    Style::new().fg(color),
+                ),
+                Span::raw(format!(
+                    "{}  {} run{}  ",
+                    glyphs.truncate(label, 28),
+                    curves.len(),
+                    if curves.len() == 1 { "" } else { "s" }
+                )),
+            ];
+            // Under the cursor: the mean there and the range around it.
+            let there = cursor.and_then(|at| {
+                band.iter()
+                    .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))
+            });
+            match (there, last) {
+                (Some(&(at, mean, low, high)), _) => {
+                    spans.push(Span::styled(
+                        fmt::num(mean),
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        format!(
+                            "  from {} to {}  at {}",
+                            fmt::num(low),
+                            fmt::num(high),
+                            place(&x, at, true)
+                        ),
+                        DIM,
+                    ));
+                }
+                (None, Some((_, mean, low, high))) => {
+                    spans.push(Span::styled(
+                        format!("last {}", fmt::num(mean)),
+                        Style::new().fg(color),
+                    ));
+                    spans.push(Span::raw(format!(
+                        "  from {} to {}",
+                        fmt::num(low),
+                        fmt::num(high)
+                    )));
+                }
+                (None, None) => {}
+            }
+            legend.push(Line::from(spans));
+        }
+        lines.push(
+            chart::Line::new(color, mean).with_band(
+                seen.iter()
+                    .map(|&(at, _, low, high)| (at, low, high))
+                    .collect(),
+            ),
+        );
+    }
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+
+    let legend_rows = (legend.len() as u16).min(area.height / 3);
+    let chart_area = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height - 1 - legend_rows,
+    );
+    Chart {
+        x_axis: axis,
+        log_y: chart.log,
         grid: true,
         x_range: app.window,
         cursor,
@@ -757,12 +1792,13 @@ fn draw_setting_panel(
     buf: &mut Buffer,
     area: Rect,
     app: &App,
-    name: &str,
+    spec: &Spec,
     key: &str,
     selected: bool,
     zoomed: bool,
 ) -> Option<(f64, f64)> {
     let glyphs = app.look.glyphs();
+    let name = spec.metrics.first()?.as_str();
     let points: Vec<(&ounce::RunInfo, serde_json::Value, f64)> = app
         .runs()
         .filter_map(|run| {
@@ -771,7 +1807,7 @@ fn draw_setting_panel(
             Some((run, value, last))
         })
         .collect();
-    let mut title = vec![panel_title(name, area.width, selected, glyphs)];
+    let mut title = vec![panel_title(&spec.title, area.width, selected, glyphs)];
     title.push(Span::styled(
         format!(
             " {} run{}",
@@ -852,7 +1888,7 @@ fn draw_setting_panel(
     let chart_area = Rect::new(below.x, below.y, below.width, below.height - legend_rows);
     Chart {
         x_axis: XAxis::Value,
-        log_y: app.log_y,
+        log_y: spec.log_y,
         log_x,
         grid: true,
         x_names: &axis.categories,
@@ -1408,6 +2444,272 @@ fn draw_weights(buf: &mut Buffer, area: Rect, app: &mut App) {
 }
 
 // ---------------------------------------------------------------------------
+// The form for a chart of one's own
+// ---------------------------------------------------------------------------
+
+/// The form a chart is put together in, over everything else: its lines on
+/// the left, and on the right the chart as it stands, drawn from the runs
+/// on the charts.
+fn draw_builder(buf: &mut Buffer, area: Rect, app: &App) {
+    let Some(builder) = &app.builder else {
+        return;
+    };
+    let glyphs = app.look.glyphs();
+    let width = area.width.saturating_sub(4).min(116);
+    let height = area.height.saturating_sub(2).min(28);
+    if width < 30 || height < 8 {
+        return;
+    }
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    Clear.render(popup, buf);
+    let block = Block::bordered()
+        .border_set(glyphs.border)
+        .title(if builder.editing.is_some() {
+            " Change a chart "
+        } else {
+            " Add a chart "
+        })
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+
+    // Beside the form when there is room for both.
+    let form_width = if inner.width >= 88 { 48 } else { inner.width };
+    let form = Rect::new(inner.x, inner.y, form_width, inner.height);
+    draw_form(buf, form, builder, glyphs);
+    let room = inner.width - form_width;
+    if room < 34 || inner.height < 8 {
+        return;
+    }
+    let preview = Rect::new(form.right() + 2, inner.y, room - 3, inner.height);
+    let draft = builder.draft();
+    if draft.metrics.is_empty() {
+        hint(
+            buf,
+            preview,
+            &["the chart appears here", "as it is put together"],
+        );
+    } else {
+        draw_mine(buf, preview, app, &draft, false, false);
+    }
+}
+
+/// The lines of the form. Only the list that has the cursor is spread out;
+/// the others say what is chosen in them.
+fn draw_form(buf: &mut Buffer, area: Rect, builder: &Builder, glyphs: &Glyphs) {
+    const LABEL: usize = 10;
+    let width = (area.width as usize).saturating_sub(1);
+    let room = width.saturating_sub(LABEL + 1);
+    let fields = builder.fields();
+    // What the spread-out list can have: the rest, less a line each for
+    // the other fields, the gap, what is wrong and the keys.
+    let list_rows = (area.height as usize)
+        .saturating_sub(fields.len() + 5)
+        .max(1);
+    let label = |field: Field, text: &str| {
+        let style = if builder.field == field {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            DIM
+        };
+        Span::styled(format!(" {text:<LABEL$}"), style)
+    };
+    // One of a few: all of them in a row, the one that is set standing out.
+    let one_of = |field: Field, names: &[&str], at: usize| -> Vec<Span<'static>> {
+        let focused = builder.field == field;
+        let mut spans = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let style = match (i == at, focused) {
+                (true, true) => Style::new()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                (true, false) => BOLD,
+                (false, _) => DIM,
+            };
+            // The brackets say which is set where there is no colour.
+            let shown = if i == at {
+                format!("[{name}]")
+            } else {
+                format!(" {name} ")
+            };
+            spans.push(Span::styled(shown, style));
+            spans.push(Span::raw(" "));
+        }
+        spans
+    };
+    let picker_lines = |field: Field, name: &str, picker: &Picker, none: &str| {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if builder.field != field {
+            let chosen = picker.chosen_labels().join(", ");
+            lines.push(Line::from(vec![
+                label(field, name),
+                if chosen.is_empty() {
+                    Span::styled(none.to_owned(), DIM)
+                } else {
+                    Span::raw(glyphs.truncate(&chosen, room))
+                },
+            ]));
+            return lines;
+        }
+        let visible = picker.visible();
+        lines.push(Line::from(vec![
+            label(field, name),
+            Span::styled(
+                format!("/{}", picker.filter),
+                Style::new().fg(Color::Yellow),
+            ),
+            Span::styled(glyphs.caret, Style::new().fg(Color::Yellow)),
+            Span::styled(
+                if picker.many {
+                    format!("  {} of {} marked", picker.chosen.len(), picker.items.len())
+                } else {
+                    format!("  {} to choose from", visible.len())
+                },
+                DIM,
+            ),
+        ]));
+        if visible.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("{:1$}nothing matches", "", LABEL + 1),
+                DIM,
+            )));
+        }
+        // The stretch of the list that has the cursor in it.
+        let first = (picker.cursor + 1).saturating_sub(list_rows);
+        for (i, (shown, value)) in visible.iter().enumerate().skip(first).take(list_rows) {
+            let here = i == picker.cursor;
+            let chosen = picker.is_chosen(value);
+            let mark = match (picker.many, chosen) {
+                (true, true) => "[x] ",
+                (true, false) => "[ ] ",
+                (false, _) => "",
+            };
+            let text = format!(
+                "{:1$}{2} {mark}{3}",
+                "",
+                LABEL - 1,
+                if here { ">" } else { " " },
+                glyphs.truncate(shown, room.saturating_sub(mark.len() + 1))
+            );
+            let style = match (here, chosen) {
+                (true, _) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                (false, true) => Style::new(),
+                (false, false) => DIM,
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+        lines
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for field in fields {
+        match field {
+            Field::Kind => {
+                // Too many for a row: the one that is set, where it is
+                // among them, and under it what such a chart shows.
+                let at = Kind::ALL
+                    .iter()
+                    .position(|kind| *kind == builder.kind)
+                    .unwrap_or(0);
+                let mut spans = vec![label(field, builder.label(field))];
+                spans.extend(one_of(field, &[builder.kind.name()], 0));
+                spans.push(Span::styled(
+                    format!(" {} of {}, arrows change it", at + 1, Kind::ALL.len()),
+                    DIM,
+                ));
+                lines.push(Line::from(spans));
+                lines.push(Line::from(Span::styled(
+                    format!("{:1$}{2}", "", LABEL + 1, builder.kind.what()),
+                    DIM,
+                )));
+            }
+            Field::Metrics => lines.extend(picker_lines(
+                field,
+                builder.label(field),
+                &builder.metrics,
+                "none yet",
+            )),
+            Field::Against => lines.extend(picker_lines(
+                field,
+                builder.label(field),
+                &builder.against,
+                "nothing to choose from",
+            )),
+            Field::By => lines.extend(picker_lines(
+                field,
+                builder.label(field),
+                &builder.by,
+                "nothing to choose from",
+            )),
+            Field::Value => {
+                let names: Vec<&str> = Of::ALL.iter().map(|of| of.name()).collect();
+                let at = Of::ALL
+                    .iter()
+                    .position(|of| *of == builder.value)
+                    .unwrap_or(0);
+                let mut spans = vec![label(field, "value")];
+                spans.extend(one_of(field, &names, at));
+                lines.push(Line::from(spans));
+            }
+            Field::Scale => {
+                let mut spans = vec![label(field, "scale")];
+                spans.extend(one_of(field, &["linear", "log"], usize::from(builder.log)));
+                lines.push(Line::from(spans));
+            }
+            Field::Title => {
+                let focused = builder.field == field;
+                let mut spans = vec![label(field, "title")];
+                if builder.title.is_empty() && !focused {
+                    spans.push(Span::styled("after what it shows", DIM));
+                } else {
+                    spans.push(Span::raw(glyphs.truncate(&builder.title, room)));
+                }
+                if focused {
+                    spans.push(Span::styled(glyphs.caret, Style::new().fg(Color::Yellow)));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+    let body = (area.height as usize).saturating_sub(3);
+    lines.truncate(body);
+    for (i, line) in lines.iter().enumerate() {
+        buf.set_line(area.x, area.y + i as u16, line, width as u16);
+    }
+
+    // At the bottom: what is wrong, then what the keys do.
+    let bottom = area.bottom();
+    if let Some(problem) = &builder.problem {
+        buf.set_stringn(
+            area.x + 1,
+            bottom.saturating_sub(3),
+            problem,
+            width.saturating_sub(1),
+            Style::new().fg(Color::Red),
+        );
+    }
+    let keys = [
+        "tab next line   arrows choose   space mark",
+        "enter keep it   esc leave   type to narrow",
+    ];
+    for (i, text) in keys.iter().enumerate() {
+        buf.set_stringn(
+            area.x + 1,
+            bottom.saturating_sub(2) + i as u16,
+            text,
+            width.saturating_sub(1),
+            DIM,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Footer and help
 // ---------------------------------------------------------------------------
 
@@ -1460,6 +2762,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         (Focus::Runs, _) => vec![
             (glyphs.key_up_down, "run"),
             ("space", "pin to compare"),
+            ("A", "pin all"),
             (glyphs.key_right, "open"),
             ("/", "filter"),
             ("tab", "view"),
@@ -1478,7 +2781,33 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
             ("esc", "back"),
             ("?", "help"),
         ],
-        (Focus::Main, Tab::Charts | Tab::System) => vec![
+        // On a chart of the user's own: what can be done to it.
+        (Focus::Main, Tab::Charts) if app.selected_mine().is_some() => vec![
+            (glyphs.key_all_ways, "chart"),
+            ("enter", "zoom"),
+            ("e", "change"),
+            ("D", "remove"),
+            ("< >", "move"),
+            ("y", "log"),
+            ("a", "add chart"),
+            ("s", "smooth"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        (Focus::Main, Tab::Charts) => vec![
+            (glyphs.key_all_ways, "chart"),
+            ("enter", "zoom"),
+            ("a", "add chart"),
+            ("s", "smooth"),
+            ("y", "log"),
+            ("x", "time"),
+            ("X", "x axis"),
+            ("d", "style"),
+            ("/", "filter"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        (Focus::Main, Tab::System) => vec![
             (glyphs.key_all_ways, "chart"),
             ("enter", "zoom"),
             ("s", "smooth"),
@@ -1548,7 +2877,7 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
         (arrows("↑ ↓", "j k"), "move in the focused pane"),
         (arrows("← →", "h l"), "switch between runs and the view"),
         ("space".into(), "pin a run: pinned runs share the charts"),
-        ("c".into(), "unpin every run"),
+        ("A  c".into(), "pin every listed run; unpin every run"),
         ("tab  1-7".into(), "change view"),
         ("enter  z".into(), "zoom the selected chart, and back"),
         ("[ ]  pgup pgdn".into(), "previous and next page"),
@@ -1564,6 +2893,15 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App) {
             format!("{}  + -  0", arrows("← →", "h l")),
             "in a zoomed chart: cursor, zoom, all",
         ),
+        (
+            "a".into(),
+            "add a chart of your own: bars, boxes, a heatmap ...",
+        ),
+        (
+            "e  D  u".into(),
+            "change or remove a chart of your own; put it back",
+        ),
+        ("< >".into(), "move a chart of your own"),
         ("d".into(), "drawing style: blocks, line, braille, ascii"),
         ("/".into(), "filter what the focused pane lists"),
         ("esc".into(), "step back: zoom, filter, pane"),

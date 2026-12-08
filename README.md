@@ -279,6 +279,7 @@ fc1.weight  grad    200  -0.0001003   0.01359    -0.0542   0.06547   1.922     0
 | `X` | Draw the charts against something else: time, another metric, or a setting such as `lr` |
 | `tab` | Charts, overview, events, console output, system load, weights, artifacts |
 | `d` | The next drawing style |
+| `a` | Add a chart of your own: several metrics on one chart, the runs as bars or boxes, a heatmap over two settings, and more |
 | `?` | Every key |
 
 ## How it compares

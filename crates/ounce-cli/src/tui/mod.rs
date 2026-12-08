@@ -1,6 +1,7 @@
 //! The live dashboard: `ounce ui`.
 
 mod app;
+mod custom;
 mod view;
 
 use std::io::{self, IsTerminal};

@@ -6,6 +6,7 @@ A store is a directory, normally named `.ounce`. Everything in it is JSON or JSO
 .ounce/
   .gitignore              ignores the store; delete it to track runs in git
   mirror.json             only in a copy of a store from another machine
+  charts.json             the charts someone put together in the dashboard
   .incoming-<pid>/        only while `ounce import` is bringing runs in
   runs/<run id>/
     meta.json
@@ -173,6 +174,32 @@ One line per artifact version.
 ```
 
 Present only in a store that `ounce sync` or `--remote` copied from another machine. For a store that `ounce share` hands out, `source` is `peer:` and the first characters of its ticket, never all of it: the ticket is a key. Such a store is read as it stood at `synced`: a run counts as crashed when its heartbeat was more than 30 seconds old at that moment, not now, and the check for a living process is skipped, since the process is on another machine. Commands that would change the store refuse to.
+
+## charts.json
+
+The charts that someone added in the dashboard, in the order they are laid out. The one file a store has that is about looking at runs, not about the runs.
+
+```json
+{"charts": [
+  {"kind": "lines", "metrics": ["train/loss", "val/loss"], "against": "step", "title": "loss"},
+  {"kind": "bars", "metrics": ["val/acc"], "value": "max"},
+  {"kind": "points", "metrics": ["val/loss"], "against": "config:lr", "log": true},
+  {"kind": "heatmap", "metrics": ["val/loss"], "against": "config:lr", "by": "batch_size"},
+  {"kind": "boxes", "metrics": ["val/acc"], "by": "optimizer"}
+]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `lines`, `bands`, `bars`, `boxes`, `points`, `heatmap` or `histogram`. |
+| `metrics` | The metrics on the chart: any number for `lines`, one for the others. |
+| `against` | What `lines`, `bands` and `points` are drawn against, as `ounce plot -x` takes it: `step`, `time`, `metric:NAME` or `config:KEY`. For a `heatmap`, the setting its columns are of, as `config:KEY`. Absent means `step`. |
+| `by` | The config key that groups the runs: a band or a box for each of its values, or the rows of a `heatmap`. Absent, the runs are taken together. |
+| `value` | Which value of each run `bars`, `boxes` and a `heatmap` are of: `last`, `min`, `max` or `mean`. Absent means `last`. |
+| `log` | A logarithmic scale for the values. |
+| `title` | A name for the chart. Absent, it is named after what it shows. |
+
+It is replaced atomically, as `meta.json` is. A chart that a reader does not understand, such as one of a kind added later, is left out of what it draws and written back unchanged. The file is not part of an archive or of a share.
 
 ## Archives
 
