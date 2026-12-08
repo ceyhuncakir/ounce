@@ -213,17 +213,15 @@ pub fn stop(ctx: &mut Ctx<'_>, args: &StopArgs) -> Result<()> {
             (None, _) => run.request_stop(reason)?,
             // The run is on another machine: the request has to get there.
             // It is the one thing ever written to the original.
-            (Some(_), Some(link)) => {
-                let request = ounce::StopRequest {
-                    t: ounce::now(),
-                    reason: reason.to_owned(),
-                };
-                link.remote.send_to_run(
-                    &run.meta.id,
-                    "stop.json",
-                    &serde_json::to_vec(&request)?,
-                )?;
-            }
+            (Some(_), Some(link)) => link.remote.stop(&run.meta.id, reason)?,
+            // Of a shared store only the start of its ticket was kept.
+            (Some(mirror), None) if mirror.source.starts_with(crate::remote::PEER) => bail!(
+                "this is a copy of {}; to stop a run there, give its ticket again: \
+                 ounce --remote {}TICKET stop {}",
+                mirror.source,
+                crate::remote::PEER,
+                run.meta.id
+            ),
             (Some(mirror), None) => bail!(
                 "this is a copy of {src}; to stop a run there: ounce --remote {src} stop {}",
                 run.meta.id,

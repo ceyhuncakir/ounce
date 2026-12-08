@@ -19,6 +19,7 @@ mod commands;
 pub mod fmt;
 pub mod glyphs;
 pub mod groups;
+pub mod peer;
 pub mod remote;
 pub mod series;
 pub mod style;
@@ -98,13 +99,28 @@ impl Ctx<'_> {
         if matches!(cli.command, Command::Sync(_)) || cli.dir.is_some() {
             return Ok(());
         }
+        // An archive to import is read into a store here: one elsewhere
+        // that is merely the default has no part in it.
+        let from_archive = matches!(&cli.command, Command::Import(args) if args.archive.is_some());
+        if from_archive {
+            if cli.remote.is_some() {
+                anyhow::bail!(
+                    "import takes runs from an archive or from --remote, not from both at once"
+                );
+            }
+            return Ok(());
+        }
         let Some(spec) = cli.remote.clone().or(remote_default) else {
             return Ok(());
         };
         let remote = remote::Remote::parse(&spec, &remote::cache_dir())?;
         remote.sync(remote::SyncOptions {
             // Fetching an artifact needs its contents, not just its record.
-            artifacts: matches!(cli.command, Command::Get(_)),
+            artifacts: match &cli.command {
+                Command::Get(_) => true,
+                Command::Import(args) => args.artifacts,
+                _ => false,
+            },
             unattended: false,
         })?;
         self.dir = Some(remote.mirror().to_path_buf());
@@ -136,6 +152,9 @@ pub fn run(cli: &Cli, ctx: &mut Ctx<'_>) -> Result<()> {
         Command::Get(args) => commands::artifacts::get(ctx, args),
         Command::Ui(args) => tui::run(ctx, args),
         Command::Sync(args) => commands::sync::sync(ctx, args, cli.remote.as_deref()),
+        Command::Share(args) => commands::share::share(ctx, args),
+        Command::Export(args) => commands::transfer::export(ctx, args),
+        Command::Import(args) => commands::transfer::import(ctx, args),
         Command::Tag(args) => commands::edit::tag(ctx, args),
         Command::Note(args) => commands::edit::note(ctx, args),
         Command::Rename(args) => commands::edit::rename(ctx, args),

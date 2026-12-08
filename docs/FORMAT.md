@@ -6,6 +6,7 @@ A store is a directory, normally named `.ounce`. Everything in it is JSON or JSO
 .ounce/
   .gitignore              ignores the store; delete it to track runs in git
   mirror.json             only in a copy of a store from another machine
+  .incoming-<pid>/        only while `ounce import` is bringing runs in
   runs/<run id>/
     meta.json
     summary.json
@@ -171,7 +172,13 @@ One line per artifact version.
 {"source":"gpu-box:work/mnist","synced":1765038000.5}
 ```
 
-Present only in a store that `ounce sync` or `--remote` copied from another machine. Such a store is read as it stood at `synced`: a run counts as crashed when its heartbeat was more than 30 seconds old at that moment, not now, and the check for a living process is skipped, since the process is on another machine. Commands that would change the store refuse to.
+Present only in a store that `ounce sync` or `--remote` copied from another machine. For a store that `ounce share` hands out, `source` is `peer:` and the first characters of its ticket, never all of it: the ticket is a key. Such a store is read as it stood at `synced`: a run counts as crashed when its heartbeat was more than 30 seconds old at that moment, not now, and the check for a living process is skipped, since the process is on another machine. Commands that would change the store refuse to.
+
+## Archives
+
+`ounce export` writes runs as a tar file with the layout of a store: `runs/<run id>/<file>` for each file of each run, the run's `meta.json` last, and `objects/<first two hex digits>/<sha256>` for the contents of artifacts when those are included. `stop.json` is never part of one. A tar of a store's own `runs` and `objects` directories is such an archive.
+
+`ounce import` unpacks into `.incoming-<pid>` inside the store and moves each run into `runs/` with one rename, so a run is there whole or not at all. See [Sharing runs](SHARING.md).
 
 ## objects/
 

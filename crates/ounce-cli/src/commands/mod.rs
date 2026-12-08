@@ -5,9 +5,11 @@ pub mod edit;
 pub mod list;
 pub mod plot;
 pub mod reproduce;
+pub mod share;
 pub mod show;
 pub mod stream;
 pub mod sync;
+pub mod transfer;
 pub mod weights;
 
 use anyhow::{Result, bail};

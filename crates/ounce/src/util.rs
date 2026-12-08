@@ -141,8 +141,13 @@ pub fn pid_alive(_pid: u32) -> bool {
     true
 }
 
-/// Run and artifact names end up in file names, command lines and tables.
-pub(crate) fn valid_ident(s: &str) -> bool {
+/// Whether `s` can be a run id or an artifact name: letters, digits, `.`,
+/// `_` and `-`, at most 64 of them, not starting with `.` or `-`.
+///
+/// They end up in file names, command lines and tables, so anything that
+/// takes one from outside (another machine, an archive) checks it with this
+/// before making a path of it.
+pub fn valid_ident(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()

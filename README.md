@@ -227,6 +227,31 @@ $ ounce --remote gpu-box:work/mnist stop baseline
 
 Any command can read a store on another machine. The far side needs only `ssh` and `rsync`, with nothing installed or running. ounce keeps a local copy up to date, and the dashboard says how fresh it is.
 
+### Share runs with someone
+
+```console
+$ ounce share baseline sgd
+sharing baseline, sgd, from /home/me/work/mnist/.ounce
+not shared: what the program printed, the code changes and the package list, the command line (--with adds them)
+
+on the other machine:
+
+  ounce --remote peer:endpointaaeaq... ui
+
+whoever has that line can read these runs, until this is ended with Ctrl-C
+```
+
+For a machine you cannot log into, and that cannot log into yours. The line it prints opens the dashboard there, on the runs as they go. The two machines are connected directly where their networks allow it and through a relay where they do not, encrypted from end to end either way. Both need [dumbpipe](https://github.com/n0-computer/dumbpipe), which carries the connection.
+
+What a program printed, its command line and its uncommitted code stay behind unless you add them with `--with`. For runs that have ended there is also a plain file to send:
+
+```console
+$ ounce export baseline -o baseline.tar
+$ ounce import baseline.tar
+```
+
+[Sharing runs](docs/SHARING.md) has the rest: what is shared, who can read, and how it works.
+
 ### Weights and artifacts
 
 ```console
@@ -268,13 +293,14 @@ fc1.weight  grad    200  -0.0001003   0.01359    -0.0542   0.06547   1.922     0
 
 ounce is the small one. Reach for it when you train on machines you reach over SSH, want your runs as files you can read and copy, and would rather not start a server or open a browser.
 
-Reach for one of the others when you need what ounce leaves out: images, audio and tables, a model registry, sweeps, or a hosted dashboard that a whole team shares.
+Reach for one of the others when you need what ounce leaves out: images, audio and tables, a model registry, sweeps, or a hosted dashboard that a whole team shares. `ounce share` shows runs to someone for as long as you keep it going; it is not a place where a team's runs live.
 
 ## Reference
 
 - [Commands, dashboard keys and drawing styles](docs/COMMANDS.md)
 - [Python and Rust API](docs/API.md)
 - [On-disk format](docs/FORMAT.md)
+- [Sharing runs](docs/SHARING.md)
 - [Changelog](CHANGELOG.md) and [contributing](CONTRIBUTING.md)
 
 ## How it stores things
@@ -318,7 +344,7 @@ Logging hands values to a background thread through a bounded queue. If you log 
 
 ## Limits
 
-- **One machine writes.** Others can read over SSH with `--remote`. There is no merging of stores and no server to push to.
+- **One machine writes.** Others can read over SSH with `--remote`, or what `ounce share` hands them. Runs that have ended can be moved between stores with `ounce export` and `ounce import`; a run that is going is written in one place only. There is no server to push to.
 - **Numbers and text only.** Scalars, events, tensor statistics, console output and files. No images, audio or tables.
 - **No sweeps.** ounce records what you run; it does not launch runs.
 - **One process per run.** One process writes a run. Other processes read.

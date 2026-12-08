@@ -65,4 +65,4 @@ pub use run::{Init, Run, init};
 pub use store::{ENV_DIR, GcReport, Mirror, RunInfo, STALE_AFTER_SECS, STORE_DIR, Store, pick};
 pub use summary::{Mark, MetricSummary, Pace, Summary};
 pub use tensor::{DEFAULT_BINS, Dtype, TensorStats};
-pub use util::{hostname, now, pid_alive};
+pub use util::{hostname, now, pid_alive, valid_ident};

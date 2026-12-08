@@ -36,12 +36,13 @@ cargo run -p ounce-cli -- ui              # look at them
 | `crates/ounce-py` | The Python extension (PyO3) |
 | `python/ounce` | The Python API, and `integrations/` for Hugging Face and Lightning |
 | `tests` | Python tests. Rust tests sit next to the code they test, and in each crate's `tests/` |
-| `docs` | The on-disk format (`FORMAT.md`), the commands and keys (`COMMANDS.md`), the Python and Rust API (`API.md`) |
+| `docs` | The on-disk format (`FORMAT.md`), the commands and keys (`COMMANDS.md`), the Python and Rust API (`API.md`), sharing runs and the conversation behind it (`SHARING.md`) |
 
 ## What a change needs
 
 - **A test that fails without it.** Behaviour that no test pins down tends to be broken by the next change.
 - **The format stays readable.** Data files are append-only and old stores must keep reading. A change to what is written goes into `docs/FORMAT.md` in the same commit; new fields are optional, and readers ignore fields they do not know.
+- **Nothing from outside becomes a path unchecked.** `ounce share`, `--remote peer:` and `ounce import` deal with another machine or with a file from one. A run id from there goes through `ounce::valid_ident`, a file name is looked up among the names the format has, and neither is joined to a directory before that. A change to the conversation of a share goes into `docs/SHARING.md` in the same commit.
 - **Every drawing style.** Anything that draws must also work with `--style ascii`, where no character outside 7-bit ASCII may appear. There is a test that checks the whole dashboard for this.
 - **No lint silenced without a reason.** Where a lint is wrong for a line, say why with `#[expect(..., reason = "...")]` or a `# noqa` followed by the reason. Public items of the `ounce` crate and of the Python package are documented; the build fails if one is not.
 - **No new runtime requirements** on the training side. The Python package depends on nothing; frameworks are imported only by their own integration.

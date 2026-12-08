@@ -2,6 +2,17 @@
 
 What changed in each release, newest first. Versions follow [semantic versioning](https://semver.org); the on-disk format has its own version number, described in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [Unreleased]
+
+Runs can leave the machine they were recorded on without ssh between the two: shared live, or sent as a file. Stores are read and written as before, and nothing was renamed or removed.
+
+- **`ounce share`.** Lets another machine read runs as they go, when neither can log into the other. It prints a ticket; `ounce --remote peer:TICKET ui` on the other machine opens the dashboard on them, and every reading command works the same way. The connection is made by [dumbpipe](https://github.com/n0-computer/dumbpipe), direct where the networks allow it and through a relay where they do not, encrypted from end to end. Starting a share needs Linux or macOS.
+- **What a share gives out.** Metrics, settings, events, weight statistics, system load and the list of artifacts. What a program printed, its command line, and its uncommitted changes and package list stay behind unless `--with output`, `--with command` or `--with code` adds them; `--artifacts` shares the contents of artifacts and `--allow-stop` lets the other side stop runs.
+- **`ounce export` and `ounce import`.** Runs that have ended, as a tar archive laid out like a store, with the same `--with` and `--artifacts`. `import` also takes runs straight from `--remote`, over ssh or from a share. A run comes in whole or not at all; one that is already there is left alone; `--as ID` settles two runs with one id.
+- **`ounce stop` on a copy of a shared store** says to give the ticket again, since only its beginning is kept.
+- **Rust API.** `ounce::valid_ident` is public: the check that a run id or artifact name is safe to make a path of.
+- **Documentation.** [docs/SHARING.md](docs/SHARING.md): the three ways to get runs to another machine, what is shared, who can read, and the conversation behind a share.
+
 ## [0.1.2] - 2026-12-07
 
 One fix for Macs, and a pass over the code itself. Stores are read and written as before, and nothing in the commands, the Python API or the Rust API was renamed or removed.

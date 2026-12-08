@@ -7,25 +7,36 @@
 //!
 //! The copy is marked as one (see [`ounce::Mirror`]), so that runs in it are
 //! judged as of the last sync and nothing is edited there by mistake.
+//!
+//! A store can also be one that somebody shares with `ounce share`, named by
+//! the ticket that command printed: `peer:TICKET`. Then there is no path to
+//! read and no rsync; the copy is kept up to date by asking the `ounce` on
+//! the other side for what it lacks (see [`crate::peer`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use ounce::{Mirror, STORE_DIR, Store};
+
+use crate::peer;
 
 /// The environment variable that names a remote store for every command.
 pub const ENV_REMOTE: &str = "OUNCE_REMOTE";
 /// The environment variable that replaces the `ssh` command used to reach
 /// it: for another port, a jump host, or a test.
 pub const ENV_SSH: &str = "OUNCE_SSH";
+/// What a store shared with `ounce share` is written with, before its
+/// ticket.
+pub const PEER: &str = "peer:";
 
 /// A store somewhere else, and where its copy is kept here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Remote {
-    /// As the user wrote it: `host:path` or a path.
+    /// As the user wrote it: `host:path`, a path, or `peer:TICKET`.
     spec: String,
     /// The machine to reach over ssh; `None` for a path on this one (a
     /// network mount, say).
@@ -34,6 +45,30 @@ pub struct Remote {
     path: String,
     /// The local copy.
     mirror: PathBuf,
+    /// Set for a store that is shared rather than read where it lies.
+    peer: Option<Peer>,
+}
+
+/// A store that another `ounce` hands out, and the conversation with it.
+#[derive(Clone, Debug)]
+struct Peer {
+    /// What `ounce share` printed over there: whoever holds it may read.
+    ticket: String,
+    /// Kept open from one sync to the next, and shared by every copy of
+    /// the [`Remote`], since setting it up takes longer than a sync does.
+    client: Arc<Mutex<Option<peer::Client>>>,
+}
+
+/// A store's source as it is shown and written down. A ticket is long, and
+/// it is a key: its beginning is enough to recognise it by.
+pub fn brief(source: &str) -> String {
+    match source.strip_prefix(PEER) {
+        Some(ticket) if ticket.chars().count() > 16 => {
+            let start: String = ticket.chars().take(12).collect();
+            format!("{PEER}{start}...")
+        }
+        _ => source.to_owned(),
+    }
 }
 
 /// Whether rsync's complaint is that the store's own directory is not there,
@@ -115,6 +150,26 @@ impl Remote {
         if spec.is_empty() {
             bail!("a remote store is written host:path, or as a path");
         }
+        if let Some(ticket) = spec.strip_prefix(PEER) {
+            let ticket = ticket.trim();
+            if ticket.is_empty() {
+                bail!("{PEER} is followed by the ticket that `ounce share` printed");
+            }
+            return Ok(Self {
+                spec: format!("{PEER}{ticket}"),
+                host: None,
+                path: String::new(),
+                // Not the ticket itself: a directory name is seen by more
+                // eyes than a key should be.
+                mirror: cache
+                    .join("remotes")
+                    .join(format!("peer-{}", peer::fingerprint(ticket.as_bytes()))),
+                peer: Some(Peer {
+                    ticket: ticket.to_owned(),
+                    client: Arc::default(),
+                }),
+            });
+        }
         // As rsync and scp read it: a colon before any slash names a host.
         let (host, path) = match (spec.find(':'), spec.find('/')) {
             (Some(colon), slash) if slash.is_none_or(|slash| colon < slash) => {
@@ -146,12 +201,18 @@ impl Remote {
             host,
             mirror: cache.join("remotes").join(slug(&canonical)),
             path,
+            peer: None,
         })
     }
 
     /// As the user wrote it.
     pub fn spec(&self) -> &str {
         &self.spec
+    }
+
+    /// As it is shown: see [`brief`].
+    pub fn shown(&self) -> String {
+        brief(&self.spec)
     }
 
     /// The local copy: a store like any other.
@@ -240,8 +301,14 @@ impl Remote {
     /// # Errors
     ///
     /// Fails when `rsync` is missing, the other machine cannot be reached,
-    /// there is no store at that path, or the copy cannot be written.
+    /// there is no store at that path, or the copy cannot be written. For a
+    /// shared store: when `dumbpipe` is missing, when nobody is sharing
+    /// under that ticket (any more), or when something asked for is not
+    /// shared.
     pub fn sync(&self, options: SyncOptions) -> Result<Store> {
+        if let Some(peer) = &self.peer {
+            return self.sync_through(peer, options);
+        }
         let runs = self.mirror.join("runs");
         fs::create_dir_all(&runs).with_context(|| format!("cannot create {}", runs.display()))?;
         let runs = format!("{}/", runs.display());
@@ -300,14 +367,83 @@ impl Remote {
         Ok(store)
     }
 
-    /// Put a small file into a run's directory over there: the one thing
-    /// ever written to the original, for `ounce stop`.
+    /// Bring the copy of a shared store up to date, by asking for what it
+    /// lacks.
+    fn sync_through(&self, peer: &Peer, options: SyncOptions) -> Result<Store> {
+        let mut held = peer.client.lock().unwrap_or_else(PoisonError::into_inner);
+        // A conversation kept from last time may have gone dead since, and
+        // only trying tells: then once more, with a new one.
+        let mut tries = if held.is_some() { 2 } else { 1 };
+        let asked = loop {
+            tries -= 1;
+            // Nothing later than this moment will be known about the runs.
+            let asked = ounce::now();
+            let result = match &mut *held {
+                Some(client) => client.sync(&self.mirror, options.artifacts),
+                None => peer::Client::dial(&peer.ticket)
+                    .with_context(|| format!("cannot reach {}", self.shown()))
+                    .and_then(|client| {
+                        held.insert(client)
+                            .sync(&self.mirror, options.artifacts)
+                            .with_context(|| self.shown())
+                    }),
+            };
+            match result {
+                Ok(()) => break asked,
+                Err(e) => {
+                    // Whatever went wrong, what follows on this connection
+                    // could not be trusted to be an answer to what is asked.
+                    if let Some(client) = held.take() {
+                        client.give_up();
+                    }
+                    if tries == 0 {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let store = Store::at(&self.mirror);
+        store.set_mirror(&Mirror {
+            source: self.shown(),
+            synced: asked,
+        })?;
+        Ok(store)
+    }
+
+    /// Ask a run over there to stop: the one thing ever done to the
+    /// original.
     ///
     /// # Errors
     ///
-    /// Fails when the file cannot be staged locally or `rsync` cannot deliver
-    /// it.
-    pub fn send_to_run(&self, run_id: &str, name: &str, bytes: &[u8]) -> Result<()> {
+    /// Fails when the request cannot be delivered, and for a shared store
+    /// when the share does not allow stopping runs.
+    pub fn stop(&self, run_id: &str, reason: &str) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            let mut held = peer.client.lock().unwrap_or_else(PoisonError::into_inner);
+            let client = match &mut *held {
+                Some(client) => client,
+                None => held.insert(
+                    peer::Client::dial(&peer.ticket)
+                        .with_context(|| format!("cannot reach {}", self.shown()))?,
+                ),
+            };
+            let asked = client.stop(run_id, reason);
+            if asked.is_err()
+                && let Some(client) = held.take()
+            {
+                client.give_up();
+            }
+            return asked;
+        }
+        let request = ounce::StopRequest {
+            t: ounce::now(),
+            reason: reason.to_owned(),
+        };
+        self.send_to_run(run_id, "stop.json", &serde_json::to_vec(&request)?)
+    }
+
+    /// Put a small file into a run's directory over there.
+    fn send_to_run(&self, run_id: &str, name: &str, bytes: &[u8]) -> Result<()> {
         let staging = self
             .mirror
             .join(format!(".{name}.{}.out", std::process::id()));
@@ -458,6 +594,40 @@ mod tests {
         // A long path still makes a short directory name.
         let long = at(&format!("gpu:{}", "deep/".repeat(60)));
         assert!(long.len() < 100, "{long}");
+    }
+
+    #[test]
+    fn a_shared_store_is_named_by_its_ticket() {
+        let ticket = "endpointaaeaqbd5mwvs7hxzq3dnyjf2uexample";
+        let remote = Remote::parse(&format!("  peer:{ticket} "), Path::new("/cache")).unwrap();
+        assert!(remote.peer.is_some() && remote.host.is_none());
+        assert_eq!(remote.spec(), format!("peer:{ticket}"));
+        // A ticket is a key: where it is shown or written down, only its
+        // beginning is.
+        assert_eq!(remote.shown(), "peer:endpointaaea...");
+        let copy = remote.mirror().to_string_lossy().into_owned();
+        assert!(copy.starts_with("/cache/remotes/peer-"), "{copy}");
+        assert!(!copy.contains("endpoint"), "{copy}");
+        let at = |spec: &str| Remote::parse(spec, Path::new("/cache")).unwrap().mirror;
+        assert_eq!(at(&format!("peer:{ticket}")), remote.mirror);
+        assert_ne!(at(&format!("peer:{ticket}x")), remote.mirror);
+        // A ticket may look like a path or a host and stays a ticket.
+        assert!(
+            Remote::parse("peer:gpu:work/proj", Path::new("/cache"))
+                .unwrap()
+                .peer
+                .is_some()
+        );
+        for bad in ["peer:", "peer:   "] {
+            assert!(Remote::parse(bad, Path::new("/cache")).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(brief("gpu-box:work/mnist"), "gpu-box:work/mnist");
+        assert_eq!(brief("peer:short"), "peer:short");
+        assert_eq!(
+            brief("/mnt/peer:a-very-long-directory-name"),
+            "/mnt/peer:a-very-long-directory-name"
+        );
     }
 
     #[test]

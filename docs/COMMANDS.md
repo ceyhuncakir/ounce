@@ -19,13 +19,17 @@ Everything the `ounce` command can do. `ounce COMMAND --help` has every flag.
 | `ounce artifacts [RUN]`, `ounce get NAME[:VERSION]` | List artifact versions; copy one out, verifying its hash. |
 | `ounce ui` | The live dashboard. |
 | `ounce sync HOST:PATH` | Copy, or bring up to date, a store from another machine. `--watch` keeps at it. |
+| `ounce share [RUNS...]` | Let another machine read runs, live, through an encrypted connection. It prints the `--remote peer:TICKET` to use there. `--with code,output,command` and `--artifacts` share more; `--allow-stop` lets the other side stop runs. |
+| `ounce export [RUNS...]`, `ounce import [ARCHIVE]` | Write runs that have ended into a tar archive (`-o FILE`, or standard output); bring the runs of an archive, or of `--remote`, into the store. `-r RUN` picks some, `--as ID` settles a clash of ids. |
 | `ounce tag`, `note`, `rename`, `rm`, `gc`, `path`, `completions` | Housekeeping. |
 
 A RUN is `latest`, `@N` (the N-th newest), an id, a name, or a unique prefix of either. Commands that take one run default to the latest. Metric patterns are exact names, words (`loss` finds `train/loss` and `val/loss`) or globs (`val/*`).
 
 Output is coloured at a terminal and plain when piped. `ounce history --csv | ...` and `ounce ls --json | jq ...` work as you would expect.
 
-Every command also takes `--dir` (which store), `--remote host:path` (a store on another machine), `--color` and `--style`.
+Every command also takes `--dir` (which store), `--remote` (a store on another machine: `host:path` over ssh, or `peer:TICKET` for one that `ounce share` hands out), `--color` and `--style`.
+
+[Sharing runs](SHARING.md) has the whole of `share`, `export` and `import`: what is shared and what is held back, who can read, and how it is encrypted.
 
 ## Dashboard keys
 

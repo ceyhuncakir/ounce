@@ -164,6 +164,7 @@ impl Fixture {
             .args(args)
             .env_remove("OUNCE_REMOTE")
             .env_remove("OUNCE_SSH")
+            .env_remove("OUNCE_PIPE")
             // Copies of remote stores go here, not into the real cache.
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env_remove("OUNCE_DIR")
@@ -1919,4 +1920,717 @@ fn the_store_is_found_from_a_subdirectory_or_the_environment() {
     let completions = fixture.run(&["completions", "zsh"]).ok();
     assert!(completions.contains("#compdef ounce") && completions.contains("compare"));
     assert!(fixture.run(&["completions", "bash"]).ok().contains("ounce"));
+}
+
+/// Stands in for dumbpipe, without a network.
+///
+/// To connect, the "ticket" is the directory of the store to be read, and
+/// what answers is an `ounce share --stdio` started on the spot, with the
+/// flags found in the file `share-args` beside the script. To listen, it
+/// says what dumbpipe says, notes where it was told to hand its connections,
+/// and stays for as long as the file `keep-listening` is there.
+fn fake_pipe(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-dumbpipe");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+here="$(dirname "$0")"
+echo "using secret key 0123456789abcdef" >&2
+case "$1" in
+connect)
+    exec "{ounce}" --dir "$2" share --stdio $(cat "$here/share-args" 2>/dev/null)
+    ;;
+listen-unix)
+    echo "$3" > "$here/socket-path"
+    echo "Forwarding incoming requests to '$3'." >&2
+    echo "To connect, use e.g.:" >&2
+    echo "dumbpipe connect-unix --socket-path /path/to/client.sock endpointfaketicket0123456789" >&2
+    echo "dumbpipe connect-tcp --addr 127.0.0.1:8080 endpointfaketicket0123456789" >&2
+    while [ -e "$here/keep-listening" ]; do sleep 0.05; done
+    exit 0
+    ;;
+esac
+exit 2
+"#,
+            ounce = env!("CARGO_BIN_EXE_ounce")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn runs_shared_from_another_machine_are_read_through_a_copy() {
+    let fixture = Fixture::new("peer");
+    let pipe = fake_pipe(&fixture.dir);
+    // What the other side started its share with.
+    let shared_with = |flags: &str| fs::write(fixture.dir.join("share-args"), flags).unwrap();
+    let far = fixture.dir.join("far/project/.ounce");
+    let start = |name: &str| {
+        ounce::init("text")
+            .store(&far)
+            .name(name)
+            .capture_git(false)
+            .system_interval(None)
+            .flush_interval(Duration::from_millis(5))
+            .command(vec![
+                "python".into(),
+                "train.py".into(),
+                "--key=hunter2".into(),
+            ])
+            .start()
+            .unwrap()
+    };
+    let done = start("done");
+    for step in 0..30u64 {
+        done.log([("loss", 1.0 / (step as f64 + 1.0))]);
+    }
+    let weights = fixture.dir.join("weights.bin");
+    fs::write(&weights, b"0123456789").unwrap();
+    done.log_artifact(&weights, ArtifactOptions::named("model"))
+        .unwrap();
+    done.finish().unwrap();
+    let live = start("live");
+    live.log([("loss", 0.5)]);
+    live.write_output(false, "first line\n");
+    live.flush().unwrap();
+
+    let there = format!("peer:{}", far.display());
+    let remote = |args: &[&str]| {
+        let mut command = fixture.bare(&["--remote", &there]);
+        command.args(args).env("OUNCE_PIPE", &pipe);
+        command
+    };
+    let run = |args: &[&str]| finish(remote(args));
+
+    // Reading commands work, on a copy that says it is one. The ticket is a
+    // key, and is not written out in full anywhere.
+    let table = run(&["ls"]).ok();
+    assert_eq!(first_columns(&table, 1), ["live", "done"], "{table}");
+    assert!(
+        table.contains("running") && table.contains("finished"),
+        "{table}"
+    );
+    let shown = format!("{}...", &there[..17]);
+    assert!(
+        table.contains(&format!("copy of {shown}, synced just now")),
+        "{table}"
+    );
+    assert!(
+        run(&["show", "done"])
+            .ok()
+            .contains("step     29 (30 log calls)")
+    );
+    assert!(
+        run(&["plot", "done", "--style", "ascii"])
+            .ok()
+            .contains("30 points")
+    );
+    assert_eq!(run(&["history", "done", "--csv"]).ok().lines().count(), 31);
+    let copies: Vec<PathBuf> = fs::read_dir(fixture.dir.join("cache/ounce/remotes"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(copies.len(), 1, "one copy, reused by every command");
+    let copy = &copies[0];
+    assert!(
+        !copy.to_string_lossy().contains("project"),
+        "the ticket is not in the name of the copy: {}",
+        copy.display()
+    );
+    let mirror = fs::read_to_string(copy.join("mirror.json")).unwrap();
+    assert!(
+        mirror.contains(&shown) && !mirror.contains("project"),
+        "{mirror}"
+    );
+    // The original was only read.
+    assert!(!far.join("mirror.json").exists());
+
+    // What the program printed, how it was started and its code stay behind
+    // unless the other side offers them.
+    let live_copy = copy.join("runs").join(live.id());
+    assert!(!live_copy.join("output.jsonl").exists());
+    let kept: Value = serde_json::from_str(&run(&["show", "done", "--json"]).ok()).unwrap();
+    assert_eq!(kept["command"], json!([]), "{kept}");
+    assert!(
+        run(&["reproduce", "done"])
+            .ok()
+            .contains("the command line")
+    );
+    shared_with("--with output,command");
+    assert_eq!(run(&["logs", "live"]).ok(), "first line\n");
+    let offered: Value = serde_json::from_str(&run(&["show", "done", "--json"]).ok()).unwrap();
+    assert_eq!(offered["command"][2], "--key=hunter2");
+
+    // What is logged over there shows up at the next command.
+    for _ in 0..10 {
+        live.log([("loss", 0.25)]);
+    }
+    live.write_output(false, "second line\n");
+    live.flush().unwrap();
+    let listed: Value = serde_json::from_str(&run(&["ls", "--json"]).ok()).unwrap();
+    assert_eq!(listed[0]["name"], "live");
+    assert_eq!(listed[0]["step"], 10);
+    assert_eq!(run(&["logs", "live"]).ok(), "first line\nsecond line\n");
+
+    // A follower keeps up, over one connection, and ends when the run does.
+    let follower = {
+        let mut command = remote(&["logs", "live", "-f"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    // The copy is not to be edited.
+    run(&["tag", "done", "nice"]).fails_with("this is a copy of peer:");
+    run(&["rm", "done", "-y"]).fails_with("delete runs there");
+
+    // Stopping a run is for the other side to allow.
+    run(&["stop", "live"]).fails_with("ounce share --allow-stop");
+    assert!(!live.should_stop());
+    shared_with("--with output --allow-stop");
+    let asked = run(&["stop", "live", "-m", "from afar"]).ok();
+    assert!(asked.starts_with("asked live ("), "{asked}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !live.should_stop() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(live.stop_reason().as_deref(), Some("from afar"));
+    live.write_output(false, "stopping\n");
+    live.finish().unwrap();
+    let followed = follower.wait_with_output().unwrap();
+    assert!(
+        followed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&followed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&followed.stdout),
+        "first line\nsecond line\nstopping\n"
+    );
+    assert!(run(&["ls", "-s", "stopped"]).ok().contains("live"));
+    // No longer offered, what was copied before goes from the copy again.
+    shared_with("");
+    run(&["ls"]).ok();
+    assert!(!live_copy.join("output.jsonl").exists());
+
+    // Artifacts: the record always, the contents when they are offered.
+    assert!(run(&["artifacts", "done"]).ok().contains("model"));
+    let fetched = fixture.dir.join("fetched.bin");
+    let get = [
+        "get",
+        "model",
+        "-r",
+        "done",
+        "-o",
+        fetched.to_str().unwrap(),
+    ];
+    run(&get).fails_with("ounce share --artifacts");
+    assert!(!fetched.exists());
+    shared_with("--artifacts");
+    run(&get).ok();
+    assert_eq!(fs::read(&fetched).unwrap(), b"0123456789");
+
+    // Only the runs that are named, when some are.
+    shared_with("done");
+    assert_eq!(first_columns(&run(&["ls"]).ok(), 1), ["done"]);
+    shared_with("--artifacts");
+
+    // `sync` on its own, and the environment variable.
+    let mut sync = fixture.bare(&["sync", &there]);
+    sync.env("OUNCE_PIPE", &pipe);
+    let synced = finish(sync).ok();
+    assert!(
+        synced.starts_with(&format!("2 runs from {shown}\n")),
+        "{synced}"
+    );
+    let mut by_env = fixture.bare(&["ls"]);
+    by_env.env("OUNCE_PIPE", &pipe).env("OUNCE_REMOTE", &there);
+    assert_eq!(first_columns(&finish(by_env).ok(), 1), ["live", "done"]);
+
+    // A run that has ended can be kept: imported into a store of one's own,
+    // with the contents of its artifacts when asked.
+    let home = fixture.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let import = |args: &[&str]| {
+        let mut command = remote(&["import"]);
+        command.args(args).current_dir(&home);
+        finish(command)
+    };
+    let imported = import(&["-r", "done", "--artifacts"]).ok();
+    assert!(
+        imported.starts_with(&format!("imported done ({}), at step 29\n", done.id())),
+        "{imported}"
+    );
+    let mine = home.join(".ounce");
+    let own = |args: &[&str]| {
+        let mut command = fixture.bare(&["--dir", mine.to_str().unwrap()]);
+        command.args(args);
+        finish(command)
+    };
+    let table = own(&["ls"]).ok();
+    assert_eq!(first_columns(&table, 1), ["done"], "{table}");
+    assert!(!table.contains("copy of"), "{table}");
+    own(&["tag", "done", "kept"]).ok();
+    let again = fixture.dir.join("again.bin");
+    own(&["get", "model", "-r", "done", "-o", again.to_str().unwrap()]).ok();
+    assert_eq!(fs::read(&again).unwrap(), b"0123456789");
+    // The rest follows, and what is here already is left as it is.
+    let rest = import(&[]).ok();
+    assert!(
+        rest.contains("imported live (") && rest.contains("already here: done"),
+        "{rest}"
+    );
+    assert!(own(&["show", "done"]).ok().contains("kept"));
+
+    // Problems are said plainly.
+    let mut missing = fixture.bare(&["--remote", &there, "ls"]);
+    missing.env("OUNCE_PIPE", fixture.dir.join("no-such-program"));
+    finish(missing).fails_with("dumbpipe is needed to read runs shared from another machine");
+    let mut nobody = fixture.bare(&["--remote", "peer:/no/such/place/anywhere", "ls"]);
+    nobody.env("OUNCE_PIPE", &pipe);
+    let nobody = finish(nobody);
+    assert!(
+        !nobody.stderr.contains("secret key"),
+        "what is not for people is not shown: {}",
+        nobody.stderr
+    );
+    nobody.fails_with("cannot reach peer:/no/such/pla...: the other machine did not answer");
+    finish(fixture.bare(&["--remote", "peer:", "ls"])).fails_with("followed by the ticket");
+    finish(fixture.bare(&["--remote", "peer:-v", "ls"])).fails_with("that is not a ticket");
+    // An archive and a store elsewhere are two sources: one at a time.
+    finish(fixture.bare(&["--remote", &there, "import", "x.tar"]))
+        .fails_with("not from both at once");
+}
+
+#[test]
+fn sharing_hands_runs_to_dumbpipe_and_ends_with_it() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new("share");
+    fixture.populate();
+    let pipe = fake_pipe(&fixture.dir);
+    let listening = fixture.dir.join("keep-listening");
+    fs::write(&listening, "").unwrap();
+    let mut sharing = fixture.command(&["share", "alpha", "--with", "code"]);
+    sharing
+        .env("OUNCE_PIPE", &pipe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut sharing = sharing.spawn().unwrap();
+    let mut said = BufReader::new(sharing.stdout.take().unwrap());
+    let mut next = || {
+        let mut line = String::new();
+        said.read_line(&mut line).unwrap();
+        line
+    };
+
+    // What is shared, what is not, and the one line to pass on.
+    let mut banner = String::new();
+    while !banner.contains("Ctrl-C") {
+        let line = next();
+        assert!(!line.is_empty(), "it ended early, after:\n{banner}");
+        banner.push_str(&line);
+    }
+    assert!(banner.starts_with("sharing alpha, from "), "{banner}");
+    assert!(
+        banner.contains("not shared: what the program printed, the command line (--with"),
+        "{banner}"
+    );
+    assert!(
+        banner.contains("\n  ounce --remote peer:endpointfaketicket0123456789 ui\n"),
+        "{banner}"
+    );
+    assert!(!banner.contains("secret key"), "{banner}");
+
+    // The socket dumbpipe hands its connections to is in a directory that
+    // is this user's alone.
+    let socket = PathBuf::from(
+        fs::read_to_string(fixture.dir.join("socket-path"))
+            .unwrap()
+            .trim(),
+    );
+    let room = socket.parent().unwrap().to_path_buf();
+    let mode = fs::metadata(&room).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+
+    // Whoever comes through it gets the runs that were named, and is seen.
+    let mut reader = UnixStream::connect(&socket).unwrap();
+    assert!(next().ends_with("connected (1 reading now)\n"));
+    reader
+        .write_all(b"{\"hello\":1}\n{\"list\":true}\n")
+        .unwrap();
+    let mut replies = BufReader::new(reader.try_clone().unwrap());
+    let mut reply = String::new();
+    replies.read_line(&mut reply).unwrap();
+    assert_eq!(reply, "{\"hello\":1}\n");
+    reply.clear();
+    replies.read_line(&mut reply).unwrap();
+    let listed: Value = serde_json::from_str(&reply).unwrap();
+    let runs = listed["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{listed}");
+    assert_eq!(
+        runs[0]["id"],
+        fixture.store().resolve("alpha").unwrap().meta.id
+    );
+    drop(replies);
+    drop(reader);
+    assert!(next().ends_with("disconnected (0 reading now)\n"));
+
+    // When dumbpipe goes, so does the share, and it tidies up after itself.
+    fs::remove_file(&listening).unwrap();
+    let ended = sharing.wait_with_output().unwrap();
+    assert_eq!(ended.status.code(), Some(1));
+    let why = String::from_utf8_lossy(&ended.stderr);
+    assert!(why.contains("dumbpipe ended"), "{why}");
+    assert!(!why.contains("secret key"), "{why}");
+    assert!(!room.exists(), "{} was left behind", room.display());
+
+    // Without dumbpipe there is nothing to share through, and that is said.
+    let mut without = fixture.command(&["share"]);
+    without.env("OUNCE_PIPE", fixture.dir.join("no-such-program"));
+    finish(without).fails_with("dumbpipe is needed to share runs with another machine");
+    fixture
+        .run(&["share", "nothing-called-this"])
+        .fails_with("nothing-called-this");
+}
+
+/// A file in a tar archive under exactly the name given: what the `tar`
+/// crate would refuse to write, an archive from elsewhere may contain.
+fn tar_entry(archive: &mut Vec<u8>, name: &str, kind: u8, data: &[u8]) {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[156] = kind;
+    if kind == b'2' {
+        header[157..168].copy_from_slice(b"/etc/passwd");
+    }
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    archive.extend_from_slice(&header);
+    archive.extend_from_slice(data);
+    archive.resize(archive.len().div_ceil(512) * 512, 0);
+}
+
+#[test]
+fn runs_travel_as_an_archive() {
+    let fixture = Fixture::new("archive");
+    fixture.populate();
+    let live = fixture.start("vision", "live", json!({}));
+    live.log([("train/loss", 0.5)]);
+    live.write_output(false, "the password is hunter2\n");
+    live.flush().unwrap();
+    let alpha = fixture.store().resolve("alpha").unwrap();
+    let archive = fixture.dir.join("runs.tar");
+    let archive = archive.to_str().unwrap();
+
+    // Every run that has ended, by default; and what is private stays out.
+    let exported = fixture.run(&["export", "-o", archive]);
+    assert!(
+        exported
+            .stderr
+            .starts_with(&format!("3 runs exported to {archive}, ")),
+        "{}",
+        exported.stderr
+    );
+    assert!(
+        exported
+            .stderr
+            .contains("not in it: what the program printed")
+            && exported.stderr.contains("left out, still running: live"),
+        "{}",
+        exported.stderr
+    );
+    assert_eq!(exported.ok(), "");
+    // Any tar reads it, and finds it laid out as a store is.
+    let listing = Command::new("tar").args(["tf", archive]).output().unwrap();
+    assert!(listing.status.success());
+    let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
+    let inside: Vec<&str> = listing.lines().collect();
+    assert!(
+        inside.contains(&format!("runs/{}/metrics.jsonl", alpha.meta.id).as_str())
+            && inside.contains(&format!("runs/{}/meta.json", alpha.meta.id).as_str()),
+        "{listing}"
+    );
+    assert!(
+        !listing.contains("output.jsonl") && !listing.contains("objects/"),
+        "{listing}"
+    );
+    fixture
+        .run(&["export", "live", "-o", archive])
+        .fails_with("live (");
+    fixture
+        .run(&["export", "live"])
+        .fails_with("is still running");
+
+    // Imported somewhere else, the runs are what they were.
+    let there = fixture.dir.join("there/.ounce");
+    let there_arg = there.to_str().unwrap().to_owned();
+    let other = |args: &[&str]| {
+        let mut command = fixture.bare(&["--dir", &there_arg]);
+        command.args(args);
+        finish(command)
+    };
+    let imported = other(&["import", archive]).ok();
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(
+            imported.contains(&format!("imported {name} (")),
+            "{imported}"
+        );
+    }
+    assert!(
+        imported.contains("without the contents of 4 artifact files: they are not in the archive"),
+        "{imported}"
+    );
+    assert_eq!(
+        first_columns(&other(&["ls"]).ok(), 1),
+        ["gamma", "beta", "alpha"]
+    );
+    for args in [
+        &["history", "alpha", "--csv", "--all"][..],
+        &["events", "alpha", "--json"],
+        &["weights", "alpha", "--json"],
+        &["artifacts", "alpha", "--json"],
+        &["history", "gamma", "--json"],
+    ] {
+        assert_eq!(other(args).ok(), fixture.run(args).ok(), "{args:?}");
+    }
+    let meta: Value = serde_json::from_str(&other(&["show", "alpha", "--json"]).ok()).unwrap();
+    assert_eq!(meta["command"], json!([]));
+    assert_eq!(meta["tags"], json!(["baseline"]));
+    assert_eq!(meta["status"], "finished");
+    assert!(
+        !there
+            .join("runs")
+            .join(&alpha.meta.id)
+            .join("output.jsonl")
+            .exists()
+    );
+    let leftovers: Vec<String> = fs::read_dir(&there)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".incoming"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Again: nothing to do. Through a pipe, with everything: what was
+    // missing is added to the runs that are here.
+    let again = other(&["import", archive]).ok();
+    assert!(
+        again.starts_with("already here: ") && !again.contains("imported"),
+        "{again}"
+    );
+    let whole = fixture
+        .command(&["export", "alpha", "--with", "all", "--artifacts"])
+        .output()
+        .unwrap();
+    assert!(whole.status.success());
+    let mut piped = fixture.bare(&["--dir", &there_arg, "import", "-"]);
+    piped.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut piped = piped.spawn().unwrap();
+    {
+        use std::io::Write;
+        piped
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&whole.stdout)
+            .unwrap();
+    }
+    let piped = piped.wait_with_output().unwrap();
+    assert!(piped.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&piped.stdout),
+        "already here: alpha (the contents of 4 artifact files were added)\n"
+    );
+    let best = fixture.dir.join("best.bin");
+    other(&[
+        "get",
+        "model:best",
+        "-r",
+        "alpha",
+        "-o",
+        best.to_str().unwrap(),
+    ])
+    .ok();
+    assert_eq!(fs::read(&best).unwrap(), vec![2u8; 8192]);
+
+    // The same id on a run that is not the same one: refused, unless it is
+    // given another id here.
+    let third = fixture.dir.join("third/.ounce");
+    let third_arg = third.to_str().unwrap().to_owned();
+    let third_run = |args: &[&str]| {
+        let mut command = fixture.bare(&["--dir", &third_arg]);
+        command.args(args);
+        finish(command)
+    };
+    let namesake = ounce::init("other")
+        .store(&third)
+        .id(&alpha.meta.id)
+        .name("namesake")
+        .capture_git(false)
+        .system_interval(None)
+        .start()
+        .unwrap();
+    namesake.finish().unwrap();
+    third_run(&["import", archive]).fails_with(&format!(
+        "already has a different run with the id {}",
+        alpha.meta.id
+    ));
+    assert_eq!(
+        first_columns(&third_run(&["ls"]).ok(), 1),
+        ["namesake"],
+        "nothing came in"
+    );
+    third_run(&["import", archive, "--as", "alpha-2"]).fails_with("--as names one run");
+    third_run(&["import", archive, "-r", "alpha", "--as", "not/an/id"]).fails_with("does not fit");
+    let renamed = third_run(&["import", archive, "-r", "alpha", "--as", "alpha-2"]).ok();
+    assert!(
+        renamed.starts_with("imported alpha (alpha-2), at step 49\n"),
+        "{renamed}"
+    );
+    let both: Value = serde_json::from_str(&third_run(&["ls", "--json", "-a"]).ok()).unwrap();
+    let ids: Vec<&str> = both
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"alpha-2") && ids.contains(&alpha.meta.id.as_str()),
+        "{ids:?}"
+    );
+    third_run(&["import", archive, "-r", "alpha", "--as", "alpha-2"])
+        .fails_with("already has a different run with the id alpha-2");
+
+    // A tar of a store's own directories is an archive too. A run in it
+    // that is still going stays out: only its own machine can go on with it.
+    let by_hand = fixture.dir.join("by-hand.tar");
+    let made = Command::new("tar")
+        .arg("cf")
+        .arg(&by_hand)
+        .arg("-C")
+        .arg(&fixture.dir)
+        .arg(".ounce/runs")
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let fourth = fixture.dir.join("fourth/.ounce");
+    let fourth_arg = fourth.to_str().unwrap().to_owned();
+    let fourth_run = |args: &[&str]| {
+        let mut command = fixture.bare(&["--dir", &fourth_arg]);
+        command.args(args);
+        finish(command)
+    };
+    let by_hand = by_hand.to_str().unwrap();
+    fourth_run(&["import", by_hand, "-r", "live"]).fails_with("is still running");
+    let taken = fourth_run(&["import", by_hand]).ok();
+    assert!(taken.contains("left out, still running: live"), "{taken}");
+    assert_eq!(
+        first_columns(&fourth_run(&["ls"]).ok(), 1),
+        ["gamma", "beta", "alpha"]
+    );
+    // Made by hand, it has everything in it, private or not.
+    assert!(
+        fourth
+            .join("runs")
+            .join(&alpha.meta.id)
+            .join("output.jsonl")
+            .exists()
+            || !alpha.output_path().exists()
+    );
+
+    // An archive from a stranger: names that point out of the store, links,
+    // and files a store does not have are passed over, and nothing of them
+    // is written anywhere.
+    let mut hostile = Vec::new();
+    let meta = fs::read(alpha.dir.join("meta.json")).unwrap();
+    let id = &alpha.meta.id;
+    tar_entry(&mut hostile, "../escaped", b'0', b"out");
+    tar_entry(
+        &mut hostile,
+        &format!("runs/{id}/../../../escaped"),
+        b'0',
+        b"out",
+    );
+    tar_entry(&mut hostile, "/tmp/ounce-test-escaped", b'0', b"out");
+    tar_entry(&mut hostile, &format!("runs/{id}/stop.json"), b'0', b"{}");
+    tar_entry(
+        &mut hostile,
+        &format!("runs/{id}/requirements.txt"),
+        b'2',
+        b"",
+    );
+    tar_entry(&mut hostile, "runs/../meta.json", b'0', &meta);
+    tar_entry(&mut hostile, &format!("runs/{id}/metrics.jsonl"), b'0', b"");
+    tar_entry(&mut hostile, &format!("runs/{id}/meta.json"), b'0', &meta);
+    hostile.resize(hostile.len() + 1024, 0);
+    let hostile_tar = fixture.dir.join("hostile.tar");
+    fs::write(&hostile_tar, &hostile).unwrap();
+    let fifth = fixture.dir.join("deep/down/fifth/.ounce");
+    let fifth_arg = fifth.to_str().unwrap().to_owned();
+    let mut careful = fixture.bare(&["--dir", &fifth_arg, "import", hostile_tar.to_str().unwrap()]);
+    careful.current_dir(&fixture.dir);
+    let careful = finish(careful).ok();
+    assert!(
+        careful.contains("imported alpha (") && careful.contains("passed over: 6 files"),
+        "{careful}"
+    );
+    let arrived: Vec<String> = fs::read_dir(fifth.join("runs").join(id))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(arrived.len(), 2, "{arrived:?}");
+    for place in [
+        fixture.dir.join("escaped"),
+        fixture.dir.join("deep/escaped"),
+        fixture.dir.join("deep/down/escaped"),
+        fixture.dir.join("deep/down/fifth/escaped"),
+        fifth.join("escaped"),
+        fifth.join("meta.json"),
+        PathBuf::from("/tmp/ounce-test-escaped"),
+    ] {
+        assert!(!place.exists(), "{} was written", place.display());
+    }
+    // A run whose directory and metadata disagree about its id is not one.
+    let mut liar = Vec::new();
+    tar_entry(&mut liar, "runs/somebody-else/meta.json", b'0', &meta);
+    liar.resize(liar.len() + 1024, 0);
+    let liar_tar = fixture.dir.join("liar.tar");
+    fs::write(&liar_tar, &liar).unwrap();
+    fourth_run(&["import", liar_tar.to_str().unwrap()]).fails_with("says its id is");
+
+    // What is not an archive, and where an archive cannot go.
+    let junk = fixture.dir.join("junk");
+    fs::write(&junk, "these are not the runs you are looking for\n").unwrap();
+    fourth_run(&["import", junk.to_str().unwrap()]).fails_with("not an archive ounce can read");
+    let empty = fixture.dir.join("empty.tar");
+    fs::write(&empty, vec![0u8; 1024]).unwrap();
+    fourth_run(&["import", empty.to_str().unwrap()]).fails_with("no runs in that archive");
+    let zipped = fixture.dir.join("runs.tar.gz");
+    fs::write(&zipped, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
+    fourth_run(&["import", zipped.to_str().unwrap()]).fails_with("gunzip -c FILE | ounce import -");
+    fourth_run(&["import", "no-such-file.tar"]).fails_with("cannot read no-such-file.tar");
+    fourth_run(&["import"]).fails_with("what to import?");
+    Store::at(&fourth)
+        .set_mirror(&ounce::Mirror {
+            source: "gpu:work".into(),
+            synced: ounce::now(),
+        })
+        .unwrap();
+    fourth_run(&["import", archive]).fails_with("is a copy of gpu:work");
 }

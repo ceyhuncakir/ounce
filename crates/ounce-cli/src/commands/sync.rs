@@ -50,7 +50,7 @@ pub fn sync(ctx: &mut Ctx<'_>, args: &SyncArgs, flag: Option<&str>) -> Result<()
             "{} run{} from {}{}",
             runs.len(),
             if runs.len() == 1 { "" } else { "s" },
-            remote.spec(),
+            remote.shown(),
             if running > 0 {
                 format!(", {running} running")
             } else {

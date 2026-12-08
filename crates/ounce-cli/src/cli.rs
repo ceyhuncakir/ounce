@@ -17,7 +17,9 @@ use crate::glyphs::Look;
     after_help = "A RUN can be: latest, @N (N-th newest), a run id or name, or a unique prefix of either.\n\
         Commands that take one run use the latest when none is given.\n\n\
         With --remote gpu:path/to/project, any command reads the runs of that machine:\n\
-        they are copied over ssh with rsync, a little at a time, and read from the copy.",
+        they are copied over ssh with rsync, a little at a time, and read from the copy.\n\
+        With --remote peer:TICKET, it reads the runs that `ounce share` hands out on a\n\
+        machine you cannot log into.",
     propagate_version = true,
     max_term_width = 100
 )]
@@ -26,7 +28,8 @@ pub struct Cli {
     #[arg(short = 'd', long, global = true, value_name = "DIR")]
     pub dir: Option<PathBuf>,
 
-    /// Read a store on another machine, as host:path [default: $`OUNCE_REMOTE`]
+    /// Read a store on another machine, as host:path, or one shared with `ounce share`, as
+    /// peer:TICKET [default: $`OUNCE_REMOTE`]
     #[arg(long, global = true, value_name = "WHERE", conflicts_with = "dir")]
     pub remote: Option<String>,
 
@@ -90,6 +93,12 @@ pub enum Command {
     Ui(UiArgs),
     /// Bring the local copy of a store on another machine up to date
     Sync(SyncArgs),
+    /// Let another machine read runs, through an encrypted connection
+    Share(ShareArgs),
+    /// Write runs into an archive
+    Export(ExportArgs),
+    /// Bring runs from an archive, or from --remote, into this store
+    Import(ImportArgs),
     /// Ask running runs to stop at their next opportunity
     Stop(StopArgs),
     /// Print how to get back the code, packages and command of a run
@@ -424,6 +433,71 @@ pub struct SyncArgs {
     pub watch: Option<f64>,
 }
 
+/// What of a run is private enough to stay behind unless it is asked for.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extra {
+    /// The uncommitted changes and the list of installed packages
+    Code,
+    /// What the program printed
+    Output,
+    /// The command line the program was started with
+    Command,
+    /// All of them
+    All,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ShareArgs {
+    /// Runs to share [default: every run, and those started while sharing]
+    pub runs: Vec<String>,
+    /// Share these too: code, output, command, or all (comma-separated or repeated).
+    /// Without it, the metrics, settings, events and weight statistics are shared
+    #[arg(long = "with", value_enum, value_delimiter = ',', value_name = "WHAT")]
+    pub with: Vec<Extra>,
+    /// Also share the contents of artifacts
+    #[arg(long)]
+    pub artifacts: bool,
+    /// Let the other side ask the runs to stop
+    #[arg(long)]
+    pub allow_stop: bool,
+    /// Speak on standard input and output instead of starting dumbpipe: for ssh, or any
+    /// pipe of your own. Then the pipe is what has to keep others out
+    #[arg(long)]
+    pub stdio: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ExportArgs {
+    /// Runs to export [default: every run that has ended]
+    pub runs: Vec<String>,
+    /// Include these too: code, output, command, or all (comma-separated or repeated).
+    /// Without it, the metrics, settings, events and weight statistics are written
+    #[arg(long = "with", value_enum, value_delimiter = ',', value_name = "WHAT")]
+    pub with: Vec<Extra>,
+    /// Also include the contents of artifacts
+    #[arg(long)]
+    pub artifacts: bool,
+    /// Where to write the archive [default: standard output, when it is not a terminal]
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ImportArgs {
+    /// The archive to read, or - for standard input. Leave it out with --remote, to
+    /// import from the store over there
+    pub archive: Option<PathBuf>,
+    /// Import only these runs (repeat for several) [default: every run that has ended]
+    #[arg(short, long = "run", value_name = "RUN")]
+    pub runs: Vec<String>,
+    /// Give the run this id here, when a different run already has its own
+    #[arg(long = "as", value_name = "ID")]
+    pub rename: Option<String>,
+    /// With --remote: bring the contents of artifacts too
+    #[arg(long)]
+    pub artifacts: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct TagArgs {
     pub run: String,
@@ -543,6 +617,43 @@ mod tests {
             vec!["ounce", "sync", "gpu:proj", "--artifacts"],
             vec!["ounce", "sync", "--remote", "gpu:proj", "--watch"],
             vec!["ounce", "sync", "gpu:proj", "-w", "30"],
+            vec!["ounce", "share"],
+            vec![
+                "ounce",
+                "share",
+                "baseline",
+                "sgd",
+                "--with",
+                "code,output",
+                "--with",
+                "command",
+                "--artifacts",
+                "--allow-stop",
+            ],
+            vec!["ounce", "share", "--stdio", "--with", "all"],
+            vec!["ounce", "--remote", "peer:abcdef", "ui"],
+            vec!["ounce", "export", "-o", "runs.tar"],
+            vec![
+                "ounce",
+                "export",
+                "baseline",
+                "--with",
+                "all",
+                "--artifacts",
+            ],
+            vec!["ounce", "import", "runs.tar"],
+            vec!["ounce", "import", "-", "-r", "baseline", "--as", "job-18"],
+            vec![
+                "ounce",
+                "--remote",
+                "peer:abcdef",
+                "import",
+                "-r",
+                "a",
+                "-r",
+                "b",
+                "--artifacts",
+            ],
             vec![
                 "ounce",
                 "ls",
@@ -607,6 +718,8 @@ mod tests {
             vec!["ounce", "--remote", "gpu:proj", "--dir", "/tmp/x", "ls"],
             vec!["ounce", "logs", "--stderr", "--stdout"],
             vec!["ounce", "reproduce", "--diff", "--packages"],
+            vec!["ounce", "share", "--with", "everything"],
+            vec!["ounce", "export", "--with"],
         ] {
             assert!(
                 Cli::try_parse_from(&args).is_err(),
