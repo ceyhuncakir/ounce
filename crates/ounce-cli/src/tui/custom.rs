@@ -36,6 +36,8 @@ pub(crate) enum Kind {
     /// How a value of one metric spreads over the listed runs: lowest,
     /// quartiles and highest, for each value of a setting.
     Boxes,
+    /// The same spread as a shape: thick where the runs lie close together.
+    Violins,
     /// Points: a metric against another, or against a setting of the runs.
     Points,
     /// A value of one metric by two settings: a cell for each pair.
@@ -43,17 +45,24 @@ pub(crate) enum Kind {
     /// How often a metric took each of its values, for each run on the
     /// charts.
     Histogram,
+    /// The same as a smooth curve, the runs one above the other.
+    Density,
+    /// The share of the listed runs whose value is at or below each value.
+    Cumulative,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Lines,
         Self::Bands,
         Self::Bars,
         Self::Boxes,
+        Self::Violins,
         Self::Points,
         Self::Heatmap,
         Self::Histogram,
+        Self::Density,
+        Self::Cumulative,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -62,9 +71,12 @@ impl Kind {
             Self::Bands => "bands",
             Self::Bars => "bars",
             Self::Boxes => "boxes",
+            Self::Violins => "violins",
             Self::Points => "points",
             Self::Heatmap => "heatmap",
             Self::Histogram => "histogram",
+            Self::Density => "density",
+            Self::Cumulative => "cumulative",
         }
     }
 
@@ -75,16 +87,30 @@ impl Kind {
             Self::Bands => "the mean of the runs and their range",
             Self::Bars => "a bar for each run",
             Self::Boxes => "how the runs spread, by a setting",
+            Self::Violins => "the shape of that spread",
             Self::Points => "a metric against a setting or metric",
             Self::Heatmap => "a metric by two settings",
             Self::Histogram => "how often a metric took each value",
+            Self::Density => "the same, as a smooth curve",
+            Self::Cumulative => "the share of runs at or below a value",
         }
     }
 
     /// Whether the chart is of a value of each run, one of last, lowest,
     /// highest and mean.
     pub(crate) fn takes_value(self) -> bool {
-        matches!(self, Self::Bars | Self::Boxes | Self::Heatmap)
+        matches!(
+            self,
+            Self::Bars | Self::Boxes | Self::Violins | Self::Heatmap | Self::Cumulative
+        )
+    }
+
+    /// Whether the runs can be grouped by a setting, without having to be.
+    pub(crate) fn groups(self) -> bool {
+        matches!(
+            self,
+            Self::Bands | Self::Boxes | Self::Violins | Self::Cumulative
+        )
     }
 }
 
@@ -153,6 +179,10 @@ pub(crate) struct Custom {
 impl Custom {
     /// What the chart is drawn against.
     pub(crate) fn x(&self) -> XKind {
+        // A cumulative curve runs along the values of its own metric.
+        if self.kind == Kind::Cumulative {
+            return XKind::Metric(self.metrics.first().cloned().unwrap_or_default());
+        }
         if let Some(name) = self.against.strip_prefix("metric:") {
             XKind::Metric(name.to_owned())
         } else if let Some(key) = self.against.strip_prefix("config:") {
@@ -175,6 +205,11 @@ impl Custom {
             (Kind::Bars, _) => format!("{metrics} by run"),
             (Kind::Boxes, _) if by.is_empty() => format!("{metrics} across runs"),
             (Kind::Boxes, _) => format!("{metrics} by {by}"),
+            (Kind::Violins, _) if by.is_empty() => format!("{metrics} across runs, shape"),
+            (Kind::Violins, _) => format!("{metrics} by {by}, shape"),
+            (Kind::Cumulative, _) if by.is_empty() => format!("{metrics}, share of runs"),
+            (Kind::Cumulative, _) => format!("{metrics}, share of runs by {by}"),
+            (Kind::Density, _) => format!("{metrics}, density"),
             (Kind::Bands, _) if by.is_empty() => format!("{metrics}, mean of runs"),
             (Kind::Bands, _) => format!("{metrics}, mean by {by}"),
             (Kind::Heatmap, XKind::Config(across)) => format!("{metrics} by {across} and {by}"),
@@ -507,7 +542,12 @@ impl Builder {
             .iter()
             .map(|key| (format!("{key} (a setting)"), format!("config:{key}")));
         let items: Vec<(String, String)> = match kind {
-            Kind::Bars | Kind::Boxes | Kind::Histogram => Vec::new(),
+            Kind::Bars
+            | Kind::Boxes
+            | Kind::Violins
+            | Kind::Histogram
+            | Kind::Density
+            | Kind::Cumulative => Vec::new(),
             Kind::Lines => steps.chain(metrics).collect(),
             Kind::Bands => steps.collect(),
             // One point per run against a setting, or the points of each
@@ -528,7 +568,7 @@ impl Builder {
         let settings = self.settings.iter().map(|key| (key.clone(), key.clone()));
         let items: Vec<(String, String)> = match kind {
             // Grouping is offered, not asked for.
-            Kind::Bands | Kind::Boxes => {
+            _ if kind.groups() => {
                 std::iter::once(("nothing: the runs together".to_owned(), String::new()))
                     .chain(settings)
                     .collect()
@@ -549,8 +589,8 @@ impl Builder {
         match self.kind {
             Kind::Lines | Kind::Points => fields.push(Field::Against),
             Kind::Bands | Kind::Heatmap => fields.extend([Field::Against, Field::By]),
-            Kind::Boxes => fields.push(Field::By),
-            Kind::Bars | Kind::Histogram => {}
+            Kind::Boxes | Kind::Violins | Kind::Cumulative => fields.push(Field::By),
+            Kind::Bars | Kind::Histogram | Kind::Density => {}
         }
         if self.kind.takes_value() {
             fields.push(Field::Value);

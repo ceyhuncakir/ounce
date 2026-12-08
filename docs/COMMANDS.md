@@ -48,7 +48,7 @@ Every command also takes `--dir` (which store), `--remote` (a store on another m
 | `s` `y` `x` | Smoothing, log scale, time axis |
 | `X` | Draw the charts against something else: a metric, or a config key for one point per listed run |
 | `d` | Next drawing style: blocks, line, braille, ascii |
-| `a` | Add a chart of your own: lines, bands, bars, boxes, points, a heatmap or a histogram |
+| `a` | Add a chart of your own, of one of ten kinds: see below |
 | `e` `D` `u` | Change the selected chart of your own; remove it; put it back |
 | `<` `>` | Move the selected chart of your own |
 | `/` | Filter the focused pane (runs by name, tag or state; metrics by name) |
@@ -70,11 +70,16 @@ The dashboard draws one chart for every metric. `a` opens a form for the charts 
 | `bands` | The runs on the charts taken together: their mean, with the range they span behind it. One band for each value of a setting, if you name one | Several seeds as one curve |
 | `bars` | One bar for each listed run: the last, lowest, highest or mean value of a metric | Which run did best |
 | `boxes` | How that value spreads over the listed runs, for each value of a setting: from the lowest to the highest, with a box around the middle half and a mark at the median | Whether one optimizer is better, or one seed was lucky |
+| `violins` | The same spread as a shape: thick where the runs lie close together, thin where they are few | Runs that fall into two camps, which a box hides |
 | `points` | A metric against a setting, one point per run; or against another metric | Loss against learning rate |
 | `heatmap` | That value by two settings: a cell for each pair of their values, holding the mean of the runs that have it | A sweep over learning rate and batch size at a glance |
 | `histogram` | How often a metric took each of its values, for each run on the charts, on one scale | The shape of a noisy metric |
+| `density` | The same as a smooth curve, the runs one above the other | Comparing those shapes between runs |
+| `cumulative` | For every value, the share of the listed runs that are at or below it. One curve for each value of a setting, if you name one | How many runs got under a loss of 0.1 |
 
-`bars`, `boxes` and `heatmap` are of every run in the list, so the filter (`/`) decides what they are of. `lines`, `bands` and `histogram` are of the runs on the charts: the pinned ones and the one under the cursor. `A` pins every listed run at once.
+`bars`, `boxes`, `violins`, `heatmap` and `cumulative` are of every run in the list, so the filter (`/`) decides what they are of. `lines`, `bands`, `histogram` and `density` are of the runs on the charts: the pinned ones and the one under the cursor. `A` pins every listed run at once.
+
+Shapes are drawn finer than a character. A cell can be filled to any eighth of its height, so a violin six rows tall has twenty-four steps of thickness each way. The `ascii` style fills whole characters, with a lighter one at the edge of the shape.
 
 In the form, `tab` moves between its lines, the arrow keys choose, `space` marks a metric, typing narrows a list, `enter` keeps the chart and `esc` leaves.
 

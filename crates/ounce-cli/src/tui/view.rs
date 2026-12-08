@@ -599,9 +599,12 @@ fn draw_mine(
     match chart.kind {
         Kind::Bars => draw_bars(buf, area, app, chart, selected),
         Kind::Boxes => draw_boxes(buf, area, app, chart, selected),
+        Kind::Violins => draw_violins(buf, area, app, chart, selected),
         Kind::Heatmap => draw_heatmap(buf, area, app, chart, selected),
-        Kind::Histogram => draw_histogram(buf, area, app, chart, selected),
+        Kind::Histogram => draw_distribution(buf, area, app, chart, selected, false),
+        Kind::Density => draw_distribution(buf, area, app, chart, selected, true),
         Kind::Bands => return draw_bands(buf, area, app, chart, selected, zoomed),
+        Kind::Cumulative => return draw_cumulative(buf, area, app, chart, selected, zoomed),
         Kind::Lines | Kind::Points => {}
     }
     if !matches!(chart.kind, Kind::Lines | Kind::Points) {
@@ -1112,6 +1115,9 @@ struct Scale {
     lo: f64,
     hi: f64,
     log: bool,
+    /// The lowest and the highest of the values themselves, which is what
+    /// is written under a plot: the scale may reach a little past them.
+    ends: (f64, f64),
 }
 
 impl Scale {
@@ -1127,6 +1133,7 @@ impl Scale {
             lo,
             hi,
             log: log && lo > 0.0,
+            ends: (lo, hi),
         })
     }
 
@@ -1142,13 +1149,48 @@ impl Scale {
         }
     }
 
-    /// The ends of the scale under a plot that starts at `x` and is `width`
-    /// cells wide.
+    /// The same scale with room at both ends: `by` of its length at each.
+    /// Values that are all the same get room around them too.
+    fn widened(self, by: f64) -> Self {
+        if self.log {
+            let room = if self.hi > self.lo {
+                (self.hi / self.lo).powf(by)
+            } else {
+                1.5
+            };
+            return Self {
+                lo: self.lo / room,
+                hi: self.hi * room,
+                ..self
+            };
+        }
+        let room = if self.hi > self.lo {
+            (self.hi - self.lo) * by
+        } else if self.lo == 0.0 {
+            1.0
+        } else {
+            self.lo.abs() * 0.5
+        };
+        Self {
+            lo: self.lo - room,
+            hi: self.hi + room,
+            ..self
+        }
+    }
+
+    /// The lowest and the highest value, written under a plot that starts
+    /// at `x` and is `width` cells wide: the lowest from where it lies, the
+    /// highest up to where it lies.
     fn draw_ends(&self, buf: &mut Buffer, x: u16, y: u16, width: usize) {
-        let (lo, hi) = (fmt::num(self.lo), fmt::num(self.hi));
-        buf.set_stringn(x, y, &lo, width, DIM);
-        if width > lo.len() + hi.len() + 1 {
-            buf.set_string(x + (width - hi.len()) as u16, y, &hi, DIM);
+        let (first, last) = (fmt::num(self.ends.0), fmt::num(self.ends.1));
+        let column =
+            |value: f64| (self.place(value) * width.saturating_sub(1) as f64).round() as usize;
+        let start = column(self.ends.0).min(width.saturating_sub(first.len()));
+        buf.set_stringn(x + start as u16, y, &first, width - start, DIM);
+        let end = (column(self.ends.1) + 1).min(width);
+        // Not where it would run into the other, or say the same again.
+        if end > start + first.len() + last.len() {
+            buf.set_string(x + (end - last.len()) as u16, y, &last, DIM);
         }
     }
 }
@@ -1160,6 +1202,34 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
     let below = sorted[at.floor() as usize];
     let above = sorted[at.ceil() as usize];
     below + (above - below) * (at - at.floor())
+}
+
+/// The values of some runs, sorted, for each value of the setting `by`: or
+/// all of them together, when there is none to group them by.
+fn grouped(rows: &[(&ounce::RunInfo, f64)], by: &str) -> Vec<(String, Vec<f64>)> {
+    let mut groups: Vec<(String, Vec<f64>)> = if by.is_empty() {
+        vec![(
+            "all runs".to_owned(),
+            rows.iter().map(|row| row.1).collect(),
+        )]
+    } else {
+        ordered(rows.iter().filter_map(|(run, _)| setting(run, by)))
+            .into_iter()
+            .map(|label| {
+                let values = rows
+                    .iter()
+                    .filter(|(run, _)| setting(run, by).is_some_and(|v| fmt::value(&v) == label))
+                    .map(|row| row.1)
+                    .collect();
+                (label, values)
+            })
+            .collect()
+    };
+    groups.retain(|(_, values)| !values.is_empty());
+    for (_, values) in &mut groups {
+        values.sort_by(f64::total_cmp);
+    }
+    groups
 }
 
 /// A chart of boxes: how a value of one metric spreads over the listed
@@ -1175,30 +1245,7 @@ fn draw_boxes(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected:
         return;
     };
     let rows = values_by_run(app, chart);
-    let mut groups: Vec<(String, Vec<f64>)> = if chart.by.is_empty() {
-        vec![(
-            "all runs".to_owned(),
-            rows.iter().map(|row| row.1).collect(),
-        )]
-    } else {
-        ordered(rows.iter().filter_map(|(run, _)| setting(run, &chart.by)))
-            .into_iter()
-            .map(|label| {
-                let values = rows
-                    .iter()
-                    .filter(|(run, _)| {
-                        setting(run, &chart.by).is_some_and(|v| fmt::value(&v) == label)
-                    })
-                    .map(|row| row.1)
-                    .collect();
-                (label, values)
-            })
-            .collect()
-    };
-    groups.retain(|(_, values)| !values.is_empty());
-    for (_, values) in &mut groups {
-        values.sort_by(f64::total_cmp);
-    }
+    let groups = grouped(&rows, &chart.by);
     let counted: usize = groups.iter().map(|group| group.1.len()).sum();
     let scale = Scale::of(
         groups.iter().flat_map(|group| group.1.iter().copied()),
@@ -1485,10 +1532,329 @@ fn draw_heatmap(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selecte
     }
 }
 
-/// A histogram for each run on the charts: how often its metric took each
-/// of its values. The runs share the scale under them, so their shapes can
-/// be compared.
-fn draw_histogram(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected: bool) {
+/// How thickly `values` lie along `scale`, at each of `columns` places from
+/// its lowest to its highest: the smooth curve through what a histogram
+/// shows in steps, 1 where they lie thickest.
+///
+/// Counted on a grid a few times finer than the columns and then smoothed,
+/// so that it costs the same for a dozen values as for a million.
+fn thickness(values: &[f64], scale: &Scale, columns: usize) -> Vec<f64> {
+    const FINER: usize = 4;
+    let bins = (columns * FINER).max(1);
+    let mut counts = vec![0.0f64; bins];
+    let (mut n, mut sum, mut squares) = (0.0f64, 0.0f64, 0.0f64);
+    for value in values {
+        let at = scale.place(*value);
+        if !at.is_finite() {
+            continue;
+        }
+        counts[((at * bins as f64) as usize).min(bins - 1)] += 1.0;
+        n += 1.0;
+        sum += at;
+        squares += at * at;
+    }
+    if n == 0.0 {
+        return vec![0.0; columns];
+    }
+    // How far to smooth: the usual rule of thumb, from how much the values
+    // vary and how many there are. All of it in parts of the scale.
+    let deviation = (squares / n - (sum / n).powi(2)).max(0.0).sqrt();
+    let quartile = |q: f64| -> f64 {
+        let mut seen = 0.0;
+        for (bin, count) in counts.iter().enumerate() {
+            seen += count;
+            if seen >= q * n {
+                return (bin as f64 + 0.5) / bins as f64;
+            }
+        }
+        1.0
+    };
+    let middle = quartile(0.75) - quartile(0.25);
+    let varies = if middle > 0.0 {
+        deviation.min(middle / 1.34)
+    } else {
+        deviation
+    };
+    // Never so little that a single value would be thinner than a column.
+    let width = (0.9 * varies * n.powf(-0.2)).max(1.0 / columns.max(1) as f64);
+    let sigma = width * bins as f64;
+    let reach = ((3.0 * sigma).ceil() as usize).clamp(1, bins);
+    let weights: Vec<f64> = (0..=reach)
+        .map(|d| (-((d * d) as f64) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let smooth: Vec<f64> = (0..bins)
+        .map(|bin| {
+            let from = bin.saturating_sub(reach);
+            let to = (bin + reach).min(bins - 1);
+            (from..=to)
+                .map(|other| counts[other] * weights[bin.abs_diff(other)])
+                .sum()
+        })
+        .collect();
+    let mut heights: Vec<f64> = smooth
+        .chunks(FINER)
+        .map(|column| column.iter().sum::<f64>() / column.len() as f64)
+        .collect();
+    heights.resize(columns, 0.0);
+    let most = heights.iter().copied().fold(0.0, f64::max);
+    if most > 0.0 {
+        for height in &mut heights {
+            *height /= most;
+        }
+    }
+    heights
+}
+
+/// A filled shape, finer than the cells it is drawn in: at each column as
+/// high as `heights` says, from 0 to 1 of the room there is. It grows up
+/// from the bottom of its `rows` rows, or, `mirrored`, both ways from their
+/// middle.
+///
+/// A cell can be filled from the bottom to any eighth of its height. Below
+/// the middle of a mirrored shape it has to be filled from the top instead,
+/// and that is the cell which is empty to the same eighth, with its two
+/// colours exchanged. The ASCII style has no part cells: it fills whole
+/// ones, and marks the edge of the shape with a lighter character.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "where, how large, of what, which way and in what colour: each is one thing"
+)]
+fn fill_shape(
+    buf: &mut Buffer,
+    x: u16,
+    top: u16,
+    rows: u16,
+    heights: &[f64],
+    mirrored: bool,
+    color: Color,
+    glyphs: &Glyphs,
+) {
+    let levels = glyphs.bars;
+    let tint = Style::new().fg(color);
+    // Nothing is drawn past the edge of the screen, however the shape was
+    // asked for.
+    let screen = buf.area;
+    let within = |column: usize, y: u16| -> Option<(u16, u16)> {
+        let at = x.checked_add(u16::try_from(column).ok()?)?;
+        (at < screen.right() && y < screen.bottom()).then_some((at, y))
+    };
+    if !mirrored || rows < 2 {
+        let steps = rows as usize * levels.len();
+        let base = top + rows.saturating_sub(1);
+        for (column, height) in heights.iter().enumerate() {
+            if *height <= 0.0 || !height.is_finite() {
+                continue;
+            }
+            // Whatever is there at all shows a step.
+            let mut left = ((height * steps as f64).round() as usize).clamp(1, steps.max(1));
+            for row in 0..rows {
+                if left == 0 {
+                    break;
+                }
+                let here = left.min(levels.len());
+                if let Some((at, y)) = within(column, base - row) {
+                    buf.set_string(at, y, levels[here - 1].to_string(), tint);
+                }
+                left -= here;
+            }
+        }
+        return;
+    }
+    let half = rows / 2;
+    // The first row below the middle.
+    let centre = top + half;
+    if levels.iter().all(char::is_ascii) {
+        for (column, height) in heights.iter().enumerate() {
+            if *height <= 0.0 || !height.is_finite() {
+                continue;
+            }
+            let reach = height * f64::from(half);
+            for out in 0..half {
+                let cover = (reach - f64::from(out)).clamp(0.0, 1.0);
+                // The rows nearest the middle show whatever is there.
+                let mark = if cover >= 0.75 {
+                    "#"
+                } else if cover >= 0.25 || out == 0 {
+                    ":"
+                } else {
+                    break;
+                };
+                for y in [centre - 1 - out, centre + out] {
+                    if let Some((at, y)) = within(column, y) {
+                        buf.set_string(at, y, mark, tint);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let steps = half as usize * levels.len();
+    for (column, height) in heights.iter().enumerate() {
+        if *height <= 0.0 || !height.is_finite() {
+            continue;
+        }
+        let total = ((height * steps as f64).round() as usize).clamp(1, steps);
+        for out in 0..half {
+            let here = total
+                .saturating_sub(out as usize * levels.len())
+                .min(levels.len());
+            if here == 0 {
+                break;
+            }
+            if let Some((at, y)) = within(column, centre - 1 - out) {
+                buf.set_string(at, y, levels[here - 1].to_string(), tint);
+            }
+            if let Some((at, y)) = within(column, centre + out) {
+                if here == levels.len() {
+                    buf.set_string(at, y, levels[here - 1].to_string(), tint);
+                } else {
+                    buf.set_string(
+                        at,
+                        y,
+                        levels[levels.len() - here - 1].to_string(),
+                        tint.add_modifier(Modifier::REVERSED),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A chart of violins: how a value of one metric spreads over the listed
+/// runs, for each value of a setting, as a shape. It is thick where the
+/// runs lie close together and thin where they are few, which a box does
+/// not show; a mark stands at the median.
+fn draw_violins(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected: bool) {
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+    let glyphs = app.look.glyphs();
+    let Some(metric) = chart.metrics.first() else {
+        return;
+    };
+    let rows = values_by_run(app, chart);
+    let groups = grouped(&rows, &chart.by);
+    let counted: usize = groups.iter().map(|group| group.1.len()).sum();
+    // With room at both ends: a shape tails off past its last value.
+    let scale = Scale::of(
+        groups.iter().flat_map(|group| group.1.iter().copied()),
+        chart.log,
+    )
+    .map(|scale| scale.widened(0.06));
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {} of {counted} run{}{}",
+            of_words(chart.value),
+            if counted == 1 { "" } else { "s" },
+            if scale.as_ref().is_some_and(|scale| scale.log) {
+                ", log scale"
+            } else {
+                ""
+            }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let Some(scale) = scale else {
+        let lacking = if rows.is_empty() {
+            format!("no run here has logged {metric}")
+        } else {
+            format!("no run here has {} in its config", chart.by)
+        };
+        hint(buf, below, &[&lacking]);
+        return;
+    };
+
+    // Every shape gets the same even number of rows, half of them above
+    // its middle; the last line is for the ends of the scale.
+    let room = (below.height as usize).saturating_sub(1);
+    let fits = (room / 2).max(1);
+    let listed = if groups.len() > fits {
+        fits.saturating_sub(1).max(1).min(groups.len())
+    } else {
+        groups.len()
+    };
+    let tall = ((room / listed) & !1).clamp(2, 8);
+    let labels = groups[..listed]
+        .iter()
+        .map(|(label, _)| style::width(label))
+        .max()
+        .unwrap_or(0)
+        .min(16)
+        .min(below.width as usize / 3);
+    let texts: Vec<String> = groups[..listed]
+        .iter()
+        .map(|(_, values)| format!("{} ({})", fmt::num(quantile(values, 0.5)), values.len()))
+        .collect();
+    let text_width = texts.iter().map(String::len).max().unwrap_or(0);
+    let plot = (below.width as usize).saturating_sub(labels + text_width + 4);
+    let plot_x = below.x + 1 + labels as u16 + 1;
+    let mut drawn = 0u16;
+    for (i, ((label, values), text)) in groups[..listed].iter().zip(&texts).enumerate() {
+        let top = below.y + (i * tall) as u16;
+        if top + tall as u16 > below.bottom() {
+            break;
+        }
+        drawn = (i + 1) as u16 * tall as u16;
+        // The row just above the middle carries what is written.
+        let middle = top + (tall / 2) as u16 - 1;
+        let color = chart::color(i);
+        buf.set_stringn(
+            below.x + 1,
+            middle,
+            glyphs.truncate(label, labels),
+            labels,
+            Style::new().fg(color),
+        );
+        if plot >= 3 {
+            let heights = thickness(values, &scale, plot);
+            fill_shape(buf, plot_x, top, tall as u16, &heights, true, color, glyphs);
+            let median =
+                plot_x + (scale.place(quantile(values, 0.5)) * (plot - 1) as f64).round() as u16;
+            for y in [middle, middle + 1] {
+                buf.set_string(median, y, glyphs.axis_v.to_string(), BOLD);
+            }
+        }
+        let text_x = (below.right() as usize).saturating_sub(text_width + 1) as u16;
+        buf.set_stringn(
+            text_x,
+            middle,
+            format!("{text:>text_width$}"),
+            text_width,
+            Style::new(),
+        );
+    }
+    let mut y = below.y + drawn;
+    if plot >= 3 && y < below.bottom() {
+        scale.draw_ends(buf, plot_x, y, plot);
+        y += 1;
+    }
+    if listed < groups.len() && y < below.bottom() {
+        buf.set_stringn(
+            below.x + 1,
+            y,
+            format!("and {} more", groups.len() - listed),
+            below.width as usize - 1,
+            DIM,
+        );
+    }
+}
+
+/// How often a metric took each of its values, for each run on the charts:
+/// as the bars of a histogram, or, `smooth`, as the curve through them. The
+/// runs are one above the other and share the scale under them, so their
+/// shapes can be compared.
+fn draw_distribution(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    chart: &Custom,
+    selected: bool,
+    smooth: bool,
+) {
     if area.height < 3 || area.width < 12 {
         return;
     }
@@ -1512,6 +1878,12 @@ fn draw_histogram(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selec
         .collect();
     let total: usize = runs.iter().map(|run| run.2.len()).sum();
     let scale = Scale::of(runs.iter().flat_map(|run| run.2.iter().copied()), chart.log);
+    // A curve tails off past the last value; bars end with it.
+    let scale = if smooth {
+        scale.map(|scale| scale.widened(0.06))
+    } else {
+        scale
+    };
 
     let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
     title.push(Span::styled(
@@ -1554,54 +1926,168 @@ fn draw_histogram(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selec
         .saturating_sub(labels + 3)
         .clamp(1, 120);
     let plot_x = below.x + 1 + labels as u16 + 1;
-    let levels = glyphs.bars;
     for (i, (color, name, values)) in runs[..listed].iter().enumerate() {
-        let base = below.y + ((i + 1) * tall) as u16 - 1;
+        let top = below.y + (i * tall) as u16;
+        let base = top + tall as u16 - 1;
         if base >= below.bottom() {
             break;
         }
-        let tint = Style::new().fg(*color);
         buf.set_stringn(
             below.x + 1,
             base,
             glyphs.truncate(name, labels),
             labels,
-            tint,
+            Style::new().fg(*color),
         );
-        let mut counts = vec![0usize; bins];
-        for value in values {
-            let bin = (scale.place(*value) * bins as f64) as usize;
-            counts[bin.min(bins - 1)] += 1;
-        }
-        let most = counts.iter().copied().max().unwrap_or(0).max(1);
-        // A bar is so many steps high, a cell holding as many steps as the
-        // style has marks for; whatever was counted at all shows one.
-        let steps = tall * levels.len();
-        for (bin, &count) in counts.iter().enumerate() {
-            if count == 0 {
-                continue;
+        let heights = if smooth {
+            thickness(values, &scale, bins)
+        } else {
+            let mut counts = vec![0.0f64; bins];
+            for value in values {
+                let bin = (scale.place(*value) * bins as f64) as usize;
+                counts[bin.min(bins - 1)] += 1.0;
             }
-            let height = ((count as f64 / most as f64) * steps as f64).round() as usize;
-            let mut left = height.clamp(1, steps);
-            for row in 0..tall {
-                if left == 0 {
-                    break;
-                }
-                let here = left.min(levels.len());
-                buf.set_string(
-                    plot_x + bin as u16,
-                    base - row as u16,
-                    levels[here - 1].to_string(),
-                    tint,
-                );
-                left -= here;
-            }
-        }
+            let most = counts.iter().copied().fold(1.0, f64::max);
+            counts.iter().map(|count| count / most).collect()
+        };
+        fill_shape(
+            buf,
+            plot_x,
+            top,
+            tall as u16,
+            &heights,
+            false,
+            *color,
+            glyphs,
+        );
     }
     let under = below.y + (listed * tall) as u16;
     if under < below.bottom() {
         scale.draw_ends(buf, plot_x, under, bins);
     }
+}
+
+/// A cumulative chart: for every value along the bottom, the share of the
+/// listed runs whose own value is at or below it. A curve that rises early
+/// is of runs that ended low. One curve for each value of a setting, when
+/// the chart groups them by one.
+fn draw_cumulative(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    chart: &Custom,
+    selected: bool,
+    zoomed: bool,
+) -> Option<(f64, f64)> {
+    if area.height < 3 || area.width < 12 {
+        return None;
+    }
+    let glyphs = app.look.glyphs();
+    let metric = chart.metrics.first()?;
+    let rows = values_by_run(app, chart);
+    let groups = grouped(&rows, &chart.by);
+    let counted: usize = groups.iter().map(|group| group.1.len()).sum();
+    let scale = Scale::of(
+        groups.iter().flat_map(|group| group.1.iter().copied()),
+        chart.log,
+    );
+
+    let mut title = vec![panel_title(&chart.name(), area.width, selected, glyphs)];
+    title.push(Span::styled(
+        format!(
+            " {} of {counted} run{}",
+            of_words(chart.value),
+            if counted == 1 { "" } else { "s" }
+        ),
+        DIM,
+    ));
+    buf.set_line(area.x, area.y, &Line::from(title), area.width);
+    let Some(scale) = scale else {
+        let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        let lacking = if rows.is_empty() {
+            format!("no run here has logged {metric}")
+        } else {
+            format!("no run here has {} in its config", chart.by)
+        };
+        hint(buf, below, &[&lacking]);
+        return None;
+    };
+
+    let x = chart.x();
+    let cursor = app.pointer.filter(|_| zoomed);
+    let mut lines: Vec<chart::Line> = Vec::new();
+    let mut legend: Vec<Line<'static>> = Vec::new();
+    for (i, (label, values)) in groups.iter().enumerate() {
+        let color = chart::color(i);
+        let n = values.len() as f64;
+        // A step up at each run's value: from the share below it to the
+        // share at or below it.
+        let mut steps: Vec<(f64, f64)> = Vec::with_capacity(values.len() * 2 + 2);
+        steps.push((scale.lo, 0.0));
+        for (seen, value) in values.iter().enumerate() {
+            steps.push((*value, seen as f64 / n));
+            steps.push((*value, (seen + 1) as f64 / n));
+        }
+        steps.push((scale.hi, 1.0));
+        let steps = match app.window {
+            Some((from, to)) => series::window(&steps, from, to),
+            None => steps,
+        };
+        lines.push(chart::Line::new(color, steps));
+        if zoomed {
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {} ", glyphs.swatch.to_string().repeat(3)),
+                    Style::new().fg(color),
+                ),
+                Span::raw(format!(
+                    "{}  {} run{}  ",
+                    glyphs.truncate(label, 28),
+                    values.len(),
+                    if values.len() == 1 { "" } else { "s" }
+                )),
+            ];
+            match cursor {
+                Some(at) => {
+                    let below = values.iter().filter(|value| **value <= at).count();
+                    spans.push(Span::styled(
+                        format!("{} of {}", below, values.len()),
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        format!("  at or below {}", place(&x, at, true)),
+                        DIM,
+                    ));
+                }
+                None => spans.push(Span::raw(format!(
+                    "half at or below {}",
+                    fmt::num(quantile(values, 0.5))
+                ))),
+            }
+            legend.push(Line::from(spans));
+        }
+    }
+
+    let legend_rows = (legend.len() as u16).min(area.height / 3);
+    let chart_area = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height - 1 - legend_rows,
+    );
+    Chart {
+        x_axis: XAxis::Value,
+        log_x: scale.log,
+        grid: true,
+        x_range: app.window,
+        cursor,
+        ..Chart::new(&lines, app.look)
+    }
+    .render(chart_area, buf);
+    for (i, line) in legend.iter().take(legend_rows as usize).enumerate() {
+        buf.set_line(area.x, chart_area.bottom() + i as u16, line, area.width);
+    }
+    Some((scale.lo, scale.hi))
 }
 
 /// A chart of bands: the runs on the charts taken together, as the mean of
@@ -2953,4 +3439,167 @@ pub(crate) fn render_to_text(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
     terminal.draw(|frame| draw(frame, app)).expect("draw");
     chart::buffer_to_text(terminal.backend().buffer(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glyphs::Look;
+
+    /// What is in a cell, and whether its two colours are exchanged.
+    fn cell(buf: &Buffer, x: u16, y: u16) -> (String, bool) {
+        let cell = buf.cell((x, y)).expect("a cell of the buffer");
+        (
+            cell.symbol().to_owned(),
+            cell.modifier.contains(Modifier::REVERSED),
+        )
+    }
+
+    fn plain(symbol: &str) -> (String, bool) {
+        (symbol.to_owned(), false)
+    }
+
+    fn exchanged(symbol: &str) -> (String, bool) {
+        (symbol.to_owned(), true)
+    }
+
+    #[test]
+    fn a_shape_is_filled_finer_than_its_cells() {
+        let glyphs = Look::Blocks.glyphs();
+        // Grown up from the bottom of two rows: sixteen steps of height.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 6, 2));
+        let heights = [1.0, 0.5, 0.25, 0.0, 0.01, f64::NAN];
+        fill_shape(&mut buf, 0, 0, 2, &heights, false, Color::Cyan, glyphs);
+        let column = |x: u16| (cell(&buf, x, 0).0, cell(&buf, x, 1).0);
+        assert_eq!(column(0), ("█".into(), "█".into()));
+        assert_eq!(column(1), (" ".into(), "█".into()));
+        assert_eq!(column(2), (" ".into(), "▄".into()));
+        assert_eq!(column(3), (" ".into(), " ".into()));
+        assert_eq!(column(4), (" ".into(), "▁".into()), "what is there shows");
+        assert_eq!(column(5), (" ".into(), " ".into()));
+
+        // Mirrored over four rows: two above the middle and two below. A
+        // cell below is filled from the top: the cell that is empty to the
+        // same height, with its colours exchanged.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 4));
+        let heights = [1.0, 0.75, 0.375, 0.25, 0.0];
+        fill_shape(&mut buf, 0, 0, 4, &heights, true, Color::Cyan, glyphs);
+        let column = |x: u16| [0, 1, 2, 3].map(|y| cell(&buf, x, y));
+        assert_eq!(column(0), [plain("█"), plain("█"), plain("█"), plain("█")]);
+        assert_eq!(
+            column(1),
+            [plain("▄"), plain("█"), plain("█"), exchanged("▄")]
+        );
+        assert_eq!(
+            column(2),
+            [plain(" "), plain("▆"), exchanged("▂"), plain(" ")]
+        );
+        assert_eq!(
+            column(3),
+            [plain(" "), plain("▄"), exchanged("▄"), plain(" ")]
+        );
+        assert_eq!(column(4), [plain(" "), plain(" "), plain(" "), plain(" ")]);
+
+        // The ASCII style has whole cells: full ones, and a lighter one at
+        // the edge of the shape. No colours are exchanged for it.
+        let ascii = Look::Ascii.glyphs();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 4));
+        fill_shape(
+            &mut buf,
+            0,
+            0,
+            4,
+            &[1.0, 0.5, 0.7, 0.05],
+            true,
+            Color::Cyan,
+            ascii,
+        );
+        let column = |x: u16| [0, 1, 2, 3].map(|y| cell(&buf, x, y));
+        assert_eq!(column(0), [plain("#"), plain("#"), plain("#"), plain("#")]);
+        assert_eq!(column(1), [plain(" "), plain("#"), plain("#"), plain(" ")]);
+        assert_eq!(column(2), [plain(":"), plain("#"), plain("#"), plain(":")]);
+        assert_eq!(column(3), [plain(" "), plain(":"), plain(":"), plain(" ")]);
+
+        // Asked to draw past the edge of the screen, it stops there.
+        for look in [Look::Blocks, Look::Ascii] {
+            for mirrored in [false, true] {
+                let mut buf = Buffer::empty(Rect::new(0, 0, 3, 3));
+                fill_shape(
+                    &mut buf,
+                    2,
+                    1,
+                    6,
+                    &[1.0; 40],
+                    mirrored,
+                    Color::Cyan,
+                    look.glyphs(),
+                );
+                fill_shape(
+                    &mut buf,
+                    0,
+                    0,
+                    1,
+                    &[0.5; 2],
+                    mirrored,
+                    Color::Cyan,
+                    look.glyphs(),
+                );
+                fill_shape(
+                    &mut buf,
+                    0,
+                    0,
+                    0,
+                    &[0.5; 2],
+                    mirrored,
+                    Color::Cyan,
+                    look.glyphs(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_is_thick_where_the_values_are() {
+        let scale = Scale::of([0.0, 10.0].into_iter(), false).unwrap();
+        // Forty values at one place and twenty at another.
+        let mut values = vec![2.0; 40];
+        values.extend(vec![8.0; 20]);
+        let heights = thickness(&values, &scale, 50);
+        assert_eq!(heights.len(), 50);
+        let peak = heights
+            .iter()
+            .position(|height| (*height - 1.0).abs() < 1e-9)
+            .unwrap();
+        assert!((9..=11).contains(&peak), "thickest at {peak}");
+        let second = heights[35..45].iter().copied().fold(0.0, f64::max);
+        assert!((0.4..0.6).contains(&second), "half as many: {second}");
+        assert!(heights[25] < 0.2, "and little between: {}", heights[25]);
+
+        // One value is a bump where it is, wide enough to be seen.
+        let one = thickness(&[5.0], &scale, 50);
+        assert!((one[24] - 1.0).abs() < 0.05 || (one[25] - 1.0).abs() < 0.05);
+        assert!(one.iter().filter(|height| **height > 0.3).count() >= 2);
+        assert!(one[5] < 1e-6 && one[45] < 1e-6);
+
+        // What is not a number is not there; nothing at all is flat.
+        assert_eq!(thickness(&[5.0, f64::NAN, f64::INFINITY], &scale, 50), one);
+        assert!(
+            thickness(&[], &scale, 50)
+                .iter()
+                .all(|height| *height == 0.0)
+        );
+        assert!(thickness(&[1.0], &scale, 0).is_empty());
+
+        // A scale with room at its ends still says where the values end.
+        let wide = Scale::of([2.0, 4.0].into_iter(), false)
+            .unwrap()
+            .widened(0.25);
+        assert_eq!((wide.lo, wide.hi, wide.ends), (1.5, 4.5, (2.0, 4.0)));
+        let same = Scale::of([3.0].into_iter(), false).unwrap().widened(0.25);
+        assert!(same.lo < 3.0 && same.hi > 3.0 && (same.place(3.0) - 0.5).abs() < 1e-9);
+        let log = Scale::of([1.0, 100.0].into_iter(), true)
+            .unwrap()
+            .widened(0.5);
+        assert!((log.lo - 0.1).abs() < 1e-9 && (log.hi - 1000.0).abs() < 1e-6);
+    }
 }

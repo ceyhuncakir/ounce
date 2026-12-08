@@ -191,11 +191,11 @@ The charts that someone added in the dashboard, in the order they are laid out. 
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `lines`, `bands`, `bars`, `boxes`, `points`, `heatmap` or `histogram`. |
+| `kind` | `lines`, `bands`, `bars`, `boxes`, `violins`, `points`, `heatmap`, `histogram`, `density` or `cumulative`. |
 | `metrics` | The metrics on the chart: any number for `lines`, one for the others. |
 | `against` | What `lines`, `bands` and `points` are drawn against, as `ounce plot -x` takes it: `step`, `time`, `metric:NAME` or `config:KEY`. For a `heatmap`, the setting its columns are of, as `config:KEY`. Absent means `step`. |
-| `by` | The config key that groups the runs: a band or a box for each of its values, or the rows of a `heatmap`. Absent, the runs are taken together. |
-| `value` | Which value of each run `bars`, `boxes` and a `heatmap` are of: `last`, `min`, `max` or `mean`. Absent means `last`. |
+| `by` | The config key that groups the runs: a band, a box, a violin or a cumulative curve for each of its values, or the rows of a `heatmap`. Absent, the runs are taken together. |
+| `value` | Which value of each run `bars`, `boxes`, `violins`, a `heatmap` and `cumulative` are of: `last`, `min`, `max` or `mean`. Absent means `last`. |
 | `log` | A logarithmic scale for the values. |
 | `title` | A name for the chart. Absent, it is named after what it shows. |
 

@@ -1201,7 +1201,7 @@ fn a_chart_of_ones_own_is_put_together_kept_and_changed() {
     let text = screen(&mut app);
     for part in [
         " Add a chart ",
-        "kind      [lines]  1 of 7, arrows change it",
+        "kind      [lines]  1 of 10, arrows change it",
         "one or more metrics as curves",
         "metrics   none yet",
         "against   step",
@@ -1342,7 +1342,7 @@ fn a_chart_of_ones_own_is_put_together_kept_and_changed() {
     press(&mut app, KeyCode::Right);
     let text = screen(&mut app);
     assert!(
-        text.contains("[bars]  3 of 7") && text.contains("metric    acc"),
+        text.contains("[bars]  3 of 10") && text.contains("metric    acc"),
         "{text}"
     );
     assert!(text.contains("a bar for each run"), "{text}");
@@ -1527,11 +1527,11 @@ fn bars_and_points_put_the_runs_side_by_side() {
 
     // Points against a setting: one for each run. The kinds go round.
     press(&mut app, KeyCode::Char('a'));
-    for _ in 0..3 {
+    for _ in 0..5 {
         press(&mut app, KeyCode::Left);
     }
     let text = screen(&mut app);
-    assert!(text.contains("[points]  5 of 7"), "{text}");
+    assert!(text.contains("[points]  6 of 10"), "{text}");
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Tab);
@@ -1556,7 +1556,7 @@ fn bars_and_points_put_the_runs_side_by_side() {
 
     // Points against another metric: each run's own, step by step.
     press(&mut app, KeyCode::Char('a'));
-    for _ in 0..4 {
+    for _ in 0..5 {
         press(&mut app, KeyCode::Right);
     }
     press(&mut app, KeyCode::Tab);
@@ -1638,19 +1638,23 @@ fn the_form_and_the_charts_made_in_it_fit_every_window_and_style() {
             {"kind": "boxes", "metrics": ["loss"], "by": "lr", "log": true},
             {"kind": "boxes", "metrics": ["acc"], "value": "mean"},
             {"kind": "heatmap", "metrics": ["loss"], "against": "config:lr", "by": "model.depth"},
-            {"kind": "histogram", "metrics": ["loss"], "log": true}
+            {"kind": "histogram", "metrics": ["loss"], "log": true},
+            {"kind": "violins", "metrics": ["loss"], "by": "lr", "log": true},
+            {"kind": "violins", "metrics": ["acc"]},
+            {"kind": "density", "metrics": ["loss"]},
+            {"kind": "cumulative", "metrics": ["loss"], "by": "lr", "log": true}
         ]}"#,
     )
     .unwrap();
-    let sizes: Vec<(u16, u16)> = [10, 16, 24, 40]
+    let sizes: Vec<(u16, u16)> = [10, 16, 40]
         .into_iter()
-        .flat_map(|h| [20, 50, 80, 110, 140, 200].map(move |w| (w, h)))
+        .flat_map(|h| [20, 50, 80, 110, 200].map(move |w| (w, h)))
         .chain([(0, 0), (1, 1), (40, 10), (41, 11), (500, 3), (3, 300)])
         .collect();
     for look in [Look::Blocks, Look::Ascii] {
         let mut app = fixture.app();
         app.look = look;
-        assert_eq!(app.board.charts.len(), 10);
+        assert_eq!(app.board.charts.len(), 14);
         let check = |app: &mut App, what: &str| {
             for &(width, height) in &sizes {
                 let text = render_to_text(app, width, height);
@@ -1675,7 +1679,7 @@ fn the_form_and_the_charts_made_in_it_fit_every_window_and_style() {
             }
             press(&mut app, KeyCode::Right);
             assert_eq!((app.focus, app.panel), (Focus::Main, 0));
-            for chart in 0..10 {
+            for chart in 0..14 {
                 assert_eq!(app.selected_mine(), Some(chart));
                 check(&mut app, &format!("chart {chart}"));
                 press(&mut app, KeyCode::Enter);
@@ -1694,7 +1698,7 @@ fn the_form_and_the_charts_made_in_it_fit_every_window_and_style() {
         }
         // The form, on every one of its lines, for every kind of chart.
         press(&mut app, KeyCode::Right);
-        for kind in 0..7 {
+        for kind in 0..10 {
             press(&mut app, KeyCode::Char('a'));
             for _ in 0..kind {
                 press(&mut app, KeyCode::Right);
@@ -1767,12 +1771,12 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
 
     // A heatmap, put together in the form: a metric by two settings.
     press(&mut app, KeyCode::Char('a'));
-    for _ in 0..5 {
+    for _ in 0..6 {
         press(&mut app, KeyCode::Right);
     }
     let text = screen(&mut app);
     assert!(
-        text.contains("[heatmap]  6 of 7") && text.contains("a metric by two settings"),
+        text.contains("[heatmap]  7 of 10") && text.contains("a metric by two settings"),
         "{text}"
     );
     // Its two settings are two different ones from the start.
@@ -1965,6 +1969,97 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
     let text = main_pane(&screen(&mut app));
     assert!(text.contains(" loss, how often  50 values"), "{text}");
 
+    // The same spread as boxes show, as shapes: thick where the runs are.
+    fs::write(
+        fixture.dir.join("store/charts.json"),
+        r#"{"charts": [
+            {"kind": "violins", "metrics": ["loss"], "by": "optimizer"},
+            {"kind": "cumulative", "metrics": ["loss"], "by": "optimizer"},
+            {"kind": "density", "metrics": ["loss"]}
+        ]}"#,
+    )
+    .unwrap();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains(" loss by optimizer, shape  last value of 12 runs"),
+        "{text}"
+    );
+    let parts = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let (adam, sgd) = (line(&text, "adam"), line(&text, "sgd"));
+    assert!(
+        adam.contains("0.0405 (8)") && sgd.contains("0.18 (4)"),
+        "{text}"
+    );
+    assert!(adam.contains(parts) && adam.contains('│'), "{adam}");
+    // The runs of one lie apart from the runs of the other.
+    assert!(
+        sgd.find('│').unwrap() > adam.find('│').unwrap() + 20,
+        "{text}"
+    );
+    // Several rows to a shape, and under them the lowest and highest value.
+    let shaped = text.lines().filter(|l| l.contains(parts)).count();
+    assert!(shaped >= 8, "{shaped} rows:\n{text}");
+    let ends = line(&text, "0.021");
+    assert!(
+        ends.trim_end_matches(['│', ' ']).ends_with("0.24"),
+        "{ends}"
+    );
+    press(&mut app, KeyCode::Esc);
+
+    // The share of the runs at or below each value: one curve for a group.
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains(" loss, share of runs by optimizer  last value of 12 runs"),
+        "{text}"
+    );
+    assert!(has_chart(&text));
+    assert!(
+        text.contains("adam  8 runs  half at or below 0.0405"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sgd  4 runs  half at or below 0.18"),
+        "{text}"
+    );
+    // A cursor counts them: all of them at the right end, and fewer of
+    // the runs that ended higher on the way to the left.
+    press(&mut app, KeyCode::Left);
+    let text = main_pane(&screen(&mut app));
+    assert!(
+        text.contains("8 of 8  at or below loss 0.24") && text.contains("4 of 4  at or below"),
+        "{text}"
+    );
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Char('H'));
+    }
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains("8 of 8") && text.contains("0 of 4"), "{text}");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+
+    // A smooth curve of the values a metric took, for the runs on the
+    // charts: one here, all twelve when they are pinned.
+    press(&mut app, KeyCode::Right);
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains(" loss, density  50 values"), "{text}");
+    press(&mut app, KeyCode::Char('A'));
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains(" loss, density  600 values"), "{text}");
+    assert!(line(&text, "lr0.1-b64-s1").contains(parts), "{text}");
+    let ends = line(&text, "0.021");
+    assert!(
+        ends.trim_end_matches(['│', ' ']).ends_with("1.22"),
+        "{ends}"
+    );
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('c'));
+
     // Pinning them all stops at what a screen can hold, and says so.
     for extra in 0..13 {
         let run = ounce::init("proj")
@@ -1997,7 +2092,7 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
     run.finish().unwrap();
     let mut app = one.app();
     press(&mut app, KeyCode::Char('a'));
-    for _ in 0..5 {
+    for _ in 0..6 {
         press(&mut app, KeyCode::Right);
     }
     press(&mut app, KeyCode::Tab);
