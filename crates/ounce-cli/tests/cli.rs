@@ -2156,7 +2156,10 @@ fn runs_shared_from_another_machine_are_read_through_a_copy() {
     // A run that has ended can be kept: imported into a store of one's own,
     // with the contents of its artifacts when asked.
     let home = fixture.dir.join("home");
-    fs::create_dir_all(&home).unwrap();
+    // A store there already, so that it is the nearest one: looking for a
+    // store goes up through the directories, and there may be one above
+    // the place the tests run in.
+    Store::create(home.join(".ounce")).unwrap();
     let import = |args: &[&str]| {
         let mut command = remote(&["import"]);
         command.args(args).current_dir(&home);

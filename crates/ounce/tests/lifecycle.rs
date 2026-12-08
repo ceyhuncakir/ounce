@@ -757,7 +757,9 @@ fn stores_are_discovered_by_walking_up() {
     let project = scratch.0.join("project");
     let deep = project.join("src/models/deep");
     fs::create_dir_all(&deep).unwrap();
-    assert_eq!(Store::find_from(&deep), None);
+    // Nothing nearer than whatever is above the place the tests run in:
+    // none, unless runs were recorded in the directory of this repository.
+    assert_eq!(Store::find_from(&deep), Store::find_from(&scratch.0));
 
     Store::create(project.join(".ounce")).unwrap();
     let found = Store::find_from(&deep).unwrap();
