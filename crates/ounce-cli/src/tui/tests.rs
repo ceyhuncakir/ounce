@@ -1174,6 +1174,13 @@ fn no_size_or_state_makes_drawing_panic() {
     }
 }
 
+/// The words of a line of the main pane, without the border it ends in.
+fn words(line: &str) -> Vec<&str> {
+    line.trim_end_matches(['│', ' '])
+        .split_whitespace()
+        .collect()
+}
+
 /// What is in the main pane, without the list of runs beside it: a line of
 /// the screen has a part of each.
 fn main_pane(text: &str) -> String {
@@ -1902,10 +1909,12 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
         start(&line(&text, "0.1 ")) > start(&line(&text, "0.01 ")) + 20,
         "{text}"
     );
-    let ends = line(&text, "0.021");
-    assert!(
-        ends.trim_end_matches(['│', ' ']).ends_with("0.24"),
-        "{ends}"
+    // Under them: what the rows are of, and what the scale is of between
+    // its lowest and its highest value.
+    assert_eq!(
+        words(&line(&text, "lr ")),
+        ["lr", "0.021", "loss", "0.24"],
+        "{text}"
     );
     press(&mut app, KeyCode::Esc);
 
@@ -2002,10 +2011,10 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
     // Several rows to a shape, and under them the lowest and highest value.
     let shaped = text.lines().filter(|l| l.contains(parts)).count();
     assert!(shaped >= 8, "{shaped} rows:\n{text}");
-    let ends = line(&text, "0.021");
-    assert!(
-        ends.trim_end_matches(['│', ' ']).ends_with("0.24"),
-        "{ends}"
+    assert_eq!(
+        words(&line(&text, "optimizer ")),
+        ["optimizer", "0.021", "loss", "0.24"],
+        "{text}"
     );
     press(&mut app, KeyCode::Esc);
 
@@ -2052,10 +2061,10 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
     let text = main_pane(&screen(&mut app));
     assert!(text.contains(" loss, density  600 values"), "{text}");
     assert!(line(&text, "lr0.1-b64-s1").contains(parts), "{text}");
-    let ends = line(&text, "0.021");
-    assert!(
-        ends.trim_end_matches(['│', ' ']).ends_with("1.22"),
-        "{ends}"
+    assert_eq!(
+        words(&line(&text, "0.021")),
+        ["0.021", "loss", "1.22"],
+        "{text}"
     );
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('c'));
@@ -2100,4 +2109,151 @@ fn a_sweep_is_seen_whole_in_a_heatmap_boxes_bands_and_histograms() {
     press(&mut app, KeyCode::Enter);
     assert!(app.builder.is_some());
     assert!(screen(&mut app).contains("these runs have fewer than two settings"));
+}
+
+#[test]
+fn charts_say_what_their_axes_are_of() {
+    let fixture = Fixture::new("axes");
+    sweep(&fixture);
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::Right);
+    // Of a chart that has the pane to itself: what is written under the
+    // numbers of its horizontal axis, and down its side (the letters that
+    // begin its rows).
+    let below = |text: &str| -> String {
+        let rows: Vec<&str> = text.lines().collect();
+        let axis = rows.iter().position(|row| row.contains('└')).unwrap();
+        words(rows[axis + 2]).join(" ")
+    };
+    let side = |text: &str| -> String {
+        let rows: Vec<&str> = text.lines().collect();
+        let axis = rows.iter().position(|row| row.contains('└')).unwrap();
+        rows[3..axis]
+            .iter()
+            .filter_map(|row| row.chars().next())
+            .filter(|c| c.is_alphabetic())
+            .collect()
+    };
+
+    // In the grid: what a chart is drawn against, before its numbers. What
+    // it is of is its name, right above it.
+    let text = main_pane(&screen(&mut app));
+    let numbers = text
+        .lines()
+        .find(|row| row.starts_with("step  0 "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(numbers.matches("step").count(), 2, "one for each chart");
+    assert_eq!(side(&text), "", "{text}");
+
+    // On its own, a chart has room for both: one under the numbers, in the
+    // middle, the other down the side.
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("step", "acc"),
+        "{text}"
+    );
+    // Whatever it is drawn against.
+    press(&mut app, KeyCode::Char('x'));
+    let text = main_pane(&screen(&mut app));
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("time", "acc"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Char('X'));
+    type_text(&mut app, "loss");
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("loss", "acc"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Char('X'));
+    type_text(&mut app, "batch_size");
+    press(&mut app, KeyCode::Enter);
+    let text = main_pane(&screen(&mut app));
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("batch_size", "acc"),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Esc);
+    // In the grid a name that long does not fit before the numbers: it
+    // stands after them, or the line above the charts has to say it.
+    let text = main_pane(&screen(&mut app));
+    assert!(text.contains("against batch_size"), "{text}");
+    press(&mut app, KeyCode::Char('x'));
+
+    // The charts of one's own say theirs too.
+    fs::write(
+        fixture.dir.join("store/charts.json"),
+        r#"{"charts": [
+            {"kind": "cumulative", "metrics": ["loss"], "by": "optimizer"},
+            {"kind": "bands", "metrics": ["acc"], "against": "time"},
+            {"kind": "points", "metrics": ["loss"], "against": "config:lr"},
+            {"kind": "heatmap", "metrics": ["loss"], "against": "config:lr", "by": "batch_size"},
+            {"kind": "histogram", "metrics": ["loss"]},
+            {"kind": "lines", "metrics": ["loss", "acc"]}
+        ]}"#,
+    )
+    .unwrap();
+    let mut app = fixture.app();
+    press(&mut app, KeyCode::Right);
+    let zoomed = |app: &mut App| -> String {
+        press(app, KeyCode::Enter);
+        let text = main_pane(&screen(app));
+        press(app, KeyCode::Esc);
+        press(app, KeyCode::Right);
+        text
+    };
+    // A cumulative curve runs along the values of its metric, and up
+    // through the share of the runs.
+    let text = zoomed(&mut app);
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("loss", "shareofruns"),
+        "{text}"
+    );
+    let text = zoomed(&mut app);
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("time", "acc"),
+        "{text}"
+    );
+    let text = zoomed(&mut app);
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("lr", "loss"),
+        "{text}"
+    );
+    // A heatmap: what its lines are of in the corner, and what its columns
+    // are of after the last of them.
+    let text = zoomed(&mut app);
+    let heading = text
+        .lines()
+        .find(|row| row.trim_start().starts_with("batch_size "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        words(heading),
+        ["batch_size", "0.001", "0.01", "0.1", "lr"],
+        "{text}"
+    );
+    // A histogram, here of the one run on the charts: what its scale is
+    // of, between the ends.
+    let text = zoomed(&mut app);
+    assert!(
+        text.lines()
+            .any(|row| words(row) == ["0.24", "loss", "1.22"]),
+        "{text}"
+    );
+    // Several metrics on one chart: no one name for the side of it.
+    let text = zoomed(&mut app);
+    assert_eq!(
+        (below(&text).as_str(), side(&text).as_str()),
+        ("step", ""),
+        "{text}"
+    );
 }

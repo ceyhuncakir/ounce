@@ -621,6 +621,16 @@ fn draw_mine(
     draw_spec(buf, area, app, &spec, selected, zoomed)
 }
 
+/// What a chart is drawn against, as the word written at its horizontal
+/// axis.
+fn axis_word(x: &XKind) -> String {
+    match x {
+        XKind::Step => "step".to_owned(),
+        XKind::Time => "time".to_owned(),
+        XKind::Metric(name) | XKind::Config(name) => name.clone(),
+    }
+}
+
 /// A place on the horizontal axis, in words: `step 1,200`, `2m 03s`,
 /// `epoch 3`. With `named`, it says what it is a place on.
 fn place(x: &XKind, at: f64, named: bool) -> String {
@@ -897,12 +907,23 @@ fn draw_spec(
         area.width,
         area.height - 1 - legend_rows,
     );
+    // What the axes are of. Down the side only where the chart has the
+    // screen to itself: in the grid, its name is right above it.
+    let across = axis_word(x);
+    let down = if zoomed && !several {
+        spec.metrics[0].as_str()
+    } else {
+        ""
+    };
     Chart {
         x_axis: axis,
         log_y: spec.log_y,
         grid: true,
         x_range: app.window,
         cursor,
+        x_label: &across,
+        x_label_apart: zoomed,
+        y_label: down,
         ..Chart::new(&lines, app.look)
     }
     .render(chart_area, buf);
@@ -1180,8 +1201,9 @@ impl Scale {
 
     /// The lowest and the highest value, written under a plot that starts
     /// at `x` and is `width` cells wide: the lowest from where it lies, the
-    /// highest up to where it lies.
-    fn draw_ends(&self, buf: &mut Buffer, x: u16, y: u16, width: usize) {
+    /// highest up to where it lies. Between them, where there is room, what
+    /// the scale is of.
+    fn draw_ends(&self, buf: &mut Buffer, x: u16, y: u16, width: usize, of: &str) {
         let (first, last) = (fmt::num(self.ends.0), fmt::num(self.ends.1));
         let column =
             |value: f64| (self.place(value) * width.saturating_sub(1) as f64).round() as usize;
@@ -1189,8 +1211,15 @@ impl Scale {
         buf.set_stringn(x + start as u16, y, &first, width - start, DIM);
         let end = (column(self.ends.1) + 1).min(width);
         // Not where it would run into the other, or say the same again.
+        let mut free = (start + first.len(), width);
         if end > start + first.len() + last.len() {
             buf.set_string(x + (end - last.len()) as u16, y, &last, DIM);
+            free.1 = end - last.len();
+        }
+        let named = style::width(of);
+        if named > 0 && free.1 >= free.0 + named + 4 {
+            let at = free.0 + (free.1 - free.0 - named) / 2;
+            buf.set_string(x + at as u16, y, of, DIM);
         }
     }
 }
@@ -1286,11 +1315,13 @@ fn draw_boxes(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected:
     } else {
         groups.len()
     };
+    // Wide enough for what the rows are called, and for what they are of.
     let labels = groups[..listed]
         .iter()
         .map(|(label, _)| style::width(label))
         .max()
         .unwrap_or(0)
+        .max(style::width(&chart.by))
         .min(16)
         .min(below.width as usize / 3);
     let texts: Vec<String> = groups[..listed]
@@ -1342,7 +1373,16 @@ fn draw_boxes(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selected:
     }
     let mut y = below.y + listed as u16;
     if plot >= 3 && y < below.bottom() {
-        scale.draw_ends(buf, plot_x, y, plot);
+        // What the rows are of, under their names; what the scale is of,
+        // between its ends.
+        buf.set_stringn(
+            below.x + 1,
+            y,
+            glyphs.truncate(&chart.by, labels),
+            labels,
+            DIM,
+        );
+        scale.draw_ends(buf, plot_x, y, plot, metric);
         y += 1;
     }
     if listed < groups.len() && y < below.bottom() {
@@ -1487,17 +1527,22 @@ fn draw_heatmap(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selecte
         let x = first_x + (i * cell) as u16;
         buf.set_stringn(x, below.y, format!("{text:>0$}", cell - 2), cell - 2, BOLD);
     }
-    if across_fit < columns.len() {
-        let x = first_x + (across_fit * cell) as u16;
-        if x < below.right() {
-            buf.set_stringn(
-                x,
-                below.y,
-                format!("+{}", columns.len() - across_fit),
-                (below.right() - x) as usize,
-                DIM,
-            );
-        }
+    // After the last of them: how many more there are, and what the
+    // columns are of.
+    let more = if across_fit < columns.len() {
+        format!("+{} ", columns.len() - across_fit)
+    } else {
+        String::new()
+    };
+    let x = first_x + (across_fit * cell) as u16;
+    if x < below.right() {
+        buf.set_stringn(
+            x,
+            below.y,
+            format!("{more}{across}"),
+            (below.right() - x) as usize,
+            DIM,
+        );
     }
     let shades = glyphs.shades;
     for (j, line) in lines.iter().take(listed).enumerate() {
@@ -1778,11 +1823,13 @@ fn draw_violins(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selecte
         groups.len()
     };
     let tall = ((room / listed) & !1).clamp(2, 8);
+    // Wide enough for what the rows are called, and for what they are of.
     let labels = groups[..listed]
         .iter()
         .map(|(label, _)| style::width(label))
         .max()
         .unwrap_or(0)
+        .max(style::width(&chart.by))
         .min(16)
         .min(below.width as usize / 3);
     let texts: Vec<String> = groups[..listed]
@@ -1829,7 +1876,14 @@ fn draw_violins(buf: &mut Buffer, area: Rect, app: &App, chart: &Custom, selecte
     }
     let mut y = below.y + drawn;
     if plot >= 3 && y < below.bottom() {
-        scale.draw_ends(buf, plot_x, y, plot);
+        buf.set_stringn(
+            below.x + 1,
+            y,
+            glyphs.truncate(&chart.by, labels),
+            labels,
+            DIM,
+        );
+        scale.draw_ends(buf, plot_x, y, plot, metric);
         y += 1;
     }
     if listed < groups.len() && y < below.bottom() {
@@ -1963,7 +2017,7 @@ fn draw_distribution(
     }
     let under = below.y + (listed * tall) as u16;
     if under < below.bottom() {
-        scale.draw_ends(buf, plot_x, under, bins);
+        scale.draw_ends(buf, plot_x, under, bins, metric);
     }
 }
 
@@ -2081,6 +2135,9 @@ fn draw_cumulative(
         grid: true,
         x_range: app.window,
         cursor,
+        x_label: metric,
+        x_label_apart: zoomed,
+        y_label: if zoomed { "share of runs" } else { "" },
         ..Chart::new(&lines, app.look)
     }
     .render(chart_area, buf);
@@ -2256,12 +2313,16 @@ fn draw_bands(
         area.width,
         area.height - 1 - legend_rows,
     );
+    let across = axis_word(&x);
     Chart {
         x_axis: axis,
         log_y: chart.log,
         grid: true,
         x_range: app.window,
         cursor,
+        x_label: &across,
+        x_label_apart: zoomed,
+        y_label: if zoomed { metric } else { "" },
         ..Chart::new(&lines, app.look)
     }
     .render(chart_area, buf);
@@ -2378,6 +2439,9 @@ fn draw_setting_panel(
         log_x,
         grid: true,
         x_names: &axis.categories,
+        x_label: key,
+        x_label_apart: zoomed,
+        y_label: if zoomed { name } else { "" },
         ..Chart::new(&lines, app.look)
     }
     .render(chart_area, buf);

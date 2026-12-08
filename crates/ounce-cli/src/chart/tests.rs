@@ -927,3 +927,119 @@ fn a_cursor_is_a_dotted_line_from_top_to_bottom() {
         assert_eq!(rows_of(&off, 46, 12), render(&lines, 46, 12, look));
     }
 }
+
+#[test]
+fn the_axes_say_what_they_are_of() {
+    let lines = [line(decay())];
+    // The numbers under a chart, and what is written down its side: the
+    // letters that begin its rows above the horizontal axis.
+    let side = |rows: &[String], below: usize| -> String {
+        rows[..rows.len() - below]
+            .iter()
+            .filter_map(|row| row.chars().next())
+            .filter(|c| c.is_alphabetic())
+            .collect()
+    };
+    for look in [Look::Line, Look::Ascii, Look::Blocks, Look::Braille] {
+        let plain = rows_of(&chart(&lines, look), 60, 14);
+        let named = rows_of(
+            &Chart {
+                x_label: "step",
+                y_label: "loss",
+                ..chart(&lines, look)
+            },
+            60,
+            14,
+        );
+        // What the horizontal axis is of stands before its numbers, like
+        // the heading of a row. It is given the room: the numbers of this
+        // chart's other axis are one character wide.
+        let numbers = named.last().unwrap();
+        let written: Vec<&str> = numbers.split_whitespace().collect();
+        assert!(numbers.starts_with("step "), "{look:?}: {named:#?}");
+        assert_eq!(written[1], "0", "{look:?}: {numbers}");
+        assert_eq!(written.last(), Some(&"200"), "{look:?}: {numbers}");
+        // What the vertical axis is of goes down the side, a character to
+        // a row, and the chart keeps its height.
+        assert_eq!(side(&plain, 2), "", "{look:?}: {plain:#?}");
+        assert_eq!(side(&named, 2), "loss", "{look:?}: {named:#?}");
+        assert_eq!(named.len(), plain.len());
+        if look == Look::Ascii {
+            assert!(named.iter().all(|row| row.is_ascii()), "{named:#?}");
+        }
+
+        // With rows to spare it gets one of its own, in the middle.
+        let apart = rows_of(
+            &Chart {
+                x_label: "learning_rate",
+                x_label_apart: true,
+                y_label: "loss",
+                ..chart(&lines, look)
+            },
+            60,
+            14,
+        );
+        assert_eq!(apart.len(), 14);
+        let name = apart.last().unwrap();
+        assert_eq!(name.trim(), "learning_rate", "{look:?}: {apart:#?}");
+        let (before, after) = (name.len() - name.trim_start().len(), 60 - name.len());
+        assert!(before.abs_diff(after) <= 8, "in the middle: {name:?}");
+        assert!(apart[12].trim_start().starts_with('0') && apart[12].ends_with("200"));
+        assert_eq!(side(&apart, 3), "loss");
+    }
+
+    let look = Look::Line;
+    let named = |name: &'static str, apart: bool, width: u16, height: u16| {
+        rows_of(
+            &Chart {
+                x_label: name,
+                x_label_apart: apart,
+                ..chart(&lines, look)
+            },
+            width,
+            height,
+        )
+    };
+    // Too long to stand before the numbers, a name stands after them where
+    // they end short of the edge. Where they do not, the numbers stay and
+    // the name goes.
+    let short = [line(
+        (0..=45).map(|i| (f64::from(i), f64::from(i))).collect(),
+    )];
+    let after = rows_of(
+        &Chart {
+            x_label: "learning_rate",
+            ..chart(&short, look)
+        },
+        200,
+        14,
+    );
+    let numbers = after.last().unwrap();
+    assert!(numbers.ends_with(" learning_rate"), "{after:#?}");
+    assert!(numbers.contains(" 40 "), "{numbers}");
+    assert_eq!(
+        named("learning_rate", false, 60, 14),
+        rows_of(&chart(&lines, look), 60, 14)
+    );
+    // A chart without rows to spare keeps the name beside the numbers.
+    let low = named("step", true, 60, 7);
+    assert!(low.last().unwrap().starts_with("step  0 "), "{low:#?}");
+    // Without a horizontal axis there are no numbers to put a name beside.
+    let flat = named("step", true, 60, 4);
+    assert!(flat.iter().all(|row| !row.contains("step")), "{flat:#?}");
+
+    // A chart that is not tall enough for the whole name down its side,
+    // or a name whose characters are wider than a cell, goes without.
+    for (name, height) in [("a/very/long/metric/name", 14), ("loss", 5), ("損失", 14)] {
+        let without = rows_of(&chart(&lines, look), 60, height);
+        let with = rows_of(
+            &Chart {
+                y_label: name,
+                ..chart(&lines, look)
+            },
+            60,
+            height,
+        );
+        assert_eq!(with, without, "{name} at {height} rows");
+    }
+}

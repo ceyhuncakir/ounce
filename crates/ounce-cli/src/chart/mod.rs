@@ -118,6 +118,18 @@ pub struct Chart<'a> {
     pub x_names: &'a [String],
     /// A place on the horizontal axis to mark with a vertical line.
     pub cursor: Option<f64>,
+    /// What the horizontal axis is of, such as `step`. Written on the row
+    /// of its numbers: before the first of them, like the heading of a row,
+    /// or, where it is too long for that, after the last if there is room.
+    /// Empty for none.
+    pub x_label: &'a str,
+    /// Give `x_label` a row of its own under the numbers, in the middle,
+    /// where it always fits: for a chart with rows to spare.
+    pub x_label_apart: bool,
+    /// What the vertical axis is of. Written down the side of the chart, a
+    /// character to a row, where the chart is tall enough for all of it.
+    /// Empty for none.
+    pub y_label: &'a str,
 }
 
 impl<'a> Chart<'a> {
@@ -134,6 +146,9 @@ impl<'a> Chart<'a> {
             x_range: None,
             x_names: &[],
             cursor: None,
+            x_label: "",
+            x_label_apart: false,
+            y_label: "",
         }
     }
 }
@@ -262,7 +277,16 @@ impl Widget for &Chart<'_> {
         let glyphs = self.look.glyphs();
         let axis_style = Style::default().fg(Color::DarkGray);
         let with_x_axis = area.height >= 5;
-        let plot_height = area.height - if with_x_axis { 2 } else { 0 };
+        let x_label_width = width(self.x_label) as u16;
+        // A row of its own for what the horizontal axis is of, if asked for
+        // and the chart can spare it.
+        let apart = self.x_label_apart && x_label_width > 0 && area.height >= 8;
+        let plot_height = area.height
+            - match (with_x_axis, apart) {
+                (false, _) => 0,
+                (true, false) => 2,
+                (true, true) => 3,
+            };
         let Some((view, y_ticks)) = self.view(plot_height) else {
             let has_points = self.lines.iter().any(|l| !l.points.is_empty());
             let message = if self.x_range.is_some() {
@@ -284,14 +308,40 @@ impl Widget for &Chart<'_> {
         };
 
         let label_width = y_ticks.iter().map(|(_, l)| width(l)).max().unwrap_or(0) as u16;
+        // What the axis is of goes down the side, a character to a row, if
+        // the chart is tall and wide enough for the whole of it and every
+        // character of it takes one cell.
+        let down: Vec<char> = self.y_label.chars().collect();
+        let side = if !down.is_empty()
+            && down.len() <= plot_height as usize
+            && width(self.y_label) == down.len()
+            && label_width + 4 + 8 <= area.width
+        {
+            2
+        } else {
+            0
+        };
+        // A short name for the horizontal axis stands before its numbers,
+        // under these labels, and is given the room for that.
+        let heading = if with_x_axis && !apart && (1..=6).contains(&x_label_width) {
+            x_label_width + 2
+        } else {
+            0
+        };
         // Labels, a space, the axis. Without room for that, just the axis.
         let gutter = if label_width + 2 + 8 <= area.width {
-            label_width + 2
+            (label_width + 2 + side).max(heading.min(area.width.saturating_sub(8)))
         } else {
             1
         };
         let plot = Rect::new(area.x + gutter, area.y, area.width - gutter, plot_height);
         let axis_x = plot.x - 1;
+        if side > 0 {
+            let top = plot.y + (plot_height - down.len() as u16) / 2;
+            for (row, character) in down.iter().enumerate() {
+                put(buf, area.x, top + row as u16, *character, axis_style);
+            }
+        }
 
         // Vertical axis, its labels, and the guide line of each.
         for y in plot.y..plot.bottom() {
@@ -321,6 +371,8 @@ impl Widget for &Chart<'_> {
             }
             let x_scale = (f64::from(plot.width) - 1.0) / (view.x1 - view.x0);
             let mut free_from = area.x;
+            // Where the first of the numbers begins.
+            let mut numbers_from = area.right();
             let labels = ticks::horizontal(
                 view.x0,
                 view.x1,
@@ -344,6 +396,28 @@ impl Widget for &Chart<'_> {
                 if start >= free_from && start + w <= area.right() {
                     buf.set_string(start, y + 1, &label, axis_style);
                     free_from = start + w + 1;
+                    numbers_from = numbers_from.min(start);
+                }
+            }
+            // What the axis is of, where the numbers leave room for it:
+            // before the first of them, like the heading of a row, or else
+            // after the last. No number gives way to it.
+            let w = x_label_width;
+            if apart {
+                let start = plot.x + plot.width.saturating_sub(w) / 2;
+                buf.set_stringn(
+                    start.max(area.x),
+                    y + 2,
+                    self.x_label,
+                    area.width as usize,
+                    axis_style,
+                );
+            } else if w > 0 {
+                let after = area.right().saturating_sub(w);
+                if area.x + w < numbers_from {
+                    buf.set_string(area.x, y + 1, self.x_label, axis_style);
+                } else if after > free_from {
+                    buf.set_string(after, y + 1, self.x_label, axis_style);
                 }
             }
         }

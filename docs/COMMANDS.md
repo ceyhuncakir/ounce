@@ -58,6 +58,8 @@ Every command also takes `--dir` (which store), `--remote` (a store on another m
 
 Zoomed into one chart, the arrows move a cursor along it and the legend reads off each run's value under it; `+` and `-` show less or more of the axis around the cursor.
 
+A zoomed chart says what its axes are of: under the numbers of the horizontal one, and down the side of the vertical one, a character to a row. In the grid a chart's name is right above it, and what it is drawn against (`step`, `time`) stands before the numbers, like the heading of a row. The charts without two axes say it where they have their scale: boxes, violins and histograms between its two ends, a heatmap in the corner and after its last column.
+
 The dashboard re-reads only what was appended since its last look, so it can stay open next to a training run. A cursor resting on the newest run follows new runs as they start.
 
 ### Charts of your own
